@@ -18,3 +18,10 @@ Thumbs.db
 
 # Logs
 *.log
+.env
+*.db
+*.sqlite
+__pycache__/
+.venv/
+node_modules/
+dist/
