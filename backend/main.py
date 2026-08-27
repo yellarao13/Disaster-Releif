@@ -147,13 +147,63 @@ def signup_verify(data:OtpVerify):
     c.close(); audit(p['username'],p['role'],'ACCOUNT_CREATED','Account created after OTP'); return {'verified':True,'message':'Account created successfully.'}
 @app.post('/auth/forgot/request-otp')
 def forgot_request(data:ForgotRequest):
-    c=db(); exists=c.execute('SELECT 1 FROM users WHERE lower(email)=lower(?) AND active=1',(data.email,)).fetchone(); c.close()
-    if not exists:return {'sent':True,'message':'If this email is registered, a verification code has been sent.'}
-    code=f'{secrets.randbelow(1000000):06d}'; c=db(); c.execute('UPDATE otp_requests SET used=1 WHERE email=? AND purpose=? AND used=0',(data.email,'reset')); c.execute('INSERT INTO otp_requests(purpose,email,code_hash,payload,expires_at) VALUES(?,?,?,?,?)',('reset',data.email.lower(),hashlib.sha256(code.encode()).hexdigest(),None,int(time.time())+OTP_MINUTES*60)); c.commit(); c.close(); sent=False
-    try:sent=send_email(data.email,'DisasterRelief password reset code',f'Your password reset code is: {code}')
-    except Exception:pass
-    if not sent and os.getenv('DISASTERRELIEF_DEV_SHOW_OTP','false').lower()!='true':raise HTTPException(503,'Email delivery is not configured on this server.')
-    return {'sent':True,'dev_otp':code if os.getenv('DISASTERRELIEF_DEV_SHOW_OTP','false').lower()=='true' else None}
+    c=db()
+
+    exists=c.execute(
+        'SELECT 1 FROM users WHERE lower(email)=lower(?) AND active=1',
+        (data.email,)
+    ).fetchone()
+
+    c.close()
+
+    if not exists:
+        raise HTTPException(404, 'No account found with this email.')
+
+    code=f'{secrets.randbelow(1000000):06d}'
+
+    c=db()
+
+    c.execute(
+        'UPDATE otp_requests SET used=1 WHERE email=? AND purpose=? AND used=0',
+        (data.email, 'reset')
+    )
+
+    c.execute(
+        'INSERT INTO otp_requests(purpose,email,code_hash,payload,expires_at) VALUES(?,?,?,?,?)',
+        (
+            'reset',
+            data.email.lower(),
+            hashlib.sha256(code.encode()).hexdigest(),
+            None,
+            int(time.time()) + OTP_MINUTES * 60
+        )
+    )
+
+    c.commit()
+    c.close()
+
+    sent=False
+
+    try:
+        sent=send_email(
+            data.email,
+            'DisasterRelief password reset code',
+            f'Your password reset code is: {code}'
+        )
+    except Exception:
+        pass
+
+    if not sent and os.getenv('DISASTERRELIEF_DEV_SHOW_OTP','false').lower()!='true':
+        raise HTTPException(
+            503,
+            'Email delivery is not configured on this server.'
+        )
+
+    return {
+        'sent': True,
+        'dev_otp': code if os.getenv('DISASTERRELIEF_DEV_SHOW_OTP','false').lower()=='true' else None
+    }
+
 @app.post('/auth/forgot/reset')
 def forgot_reset(data:ResetPassword):
     if not valid_password(data.new_password):raise HTTPException(400,'Password must be 8-15 characters and include capital, small, digit and special character.')
