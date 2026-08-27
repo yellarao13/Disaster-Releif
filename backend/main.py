@@ -13,7 +13,7 @@ DB_PATH=BASE_DIR/'disaster_relief.db'
 UPLOAD_DIR=BASE_DIR/'uploads'; UPLOAD_DIR.mkdir(exist_ok=True)
 logging.getLogger('uvicorn.access').disabled=True
 app=FastAPI(title='DisasterRelief API',version='2.0.0')
-app.add_middleware(CORSMiddleware,allow_origins=['http://localhost:5173','http://127.0.0.1:5173','http://localhost:5174','http://127.0.0.1:5174'],allow_credentials=True,allow_methods=['*'],allow_headers=['*'])
+app.add_middleware(CORSMiddleware,allow_origins=['http://localhost:5173','http://127.0.0.1:5173','http://localhost:5174','http://127.0.0.1:5174'],allow_origin_regex=r'https://.*\.onrender\.com',allow_credentials=True,allow_methods=['*'],allow_headers=['*'])
 ADMIN_USERNAME=os.getenv('RELIEFOPS_ADMIN_USERNAME',os.getenv('DISASTERRELIEF_ADMIN_USERNAME','admin'))
 ADMIN_PASSWORD=os.getenv('RELIEFOPS_ADMIN_PASSWORD',os.getenv('DISASTERRELIEF_ADMIN_PASSWORD',''))
 OTP_MINUTES=10
