@@ -1,16 +1,16 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Activity,
   AlertTriangle,
   ArrowLeft,
-  ArrowRight,
   Bell,
   Boxes,
   Camera,
   Check,
   ChevronRight,
   CircleUserRound,
+  Edit3,
   Eye,
   EyeOff,
   FileText,
@@ -30,7 +30,6 @@ import {
   Sun,
   Trash2,
   Users,
-  Video,
   X,
   Zap,
 } from "lucide-react";
@@ -64,6 +63,13 @@ type Incident = {
   description?: string;
   photo_path?: string | null;
   submitted_by?: number;
+  status: string;
+  assigned_coordinator_id?: number | null;
+  reviewed_at?: string | null;
+  rejection_reason?: string | null;
+  allocation_json?: string | null;
+  completed_at?: string | null;
+  completion_note?: string | null;
 };
 type Resource = {
   id: number;
@@ -81,12 +87,9 @@ type Notice = {
   created_at: string;
   read: number;
 };
-type Page = string;
-
-const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
-const TOKEN_KEY = "disasterrelief_token";
-const ROLE_KEY = "disasterrelief_role";
-
+const API = import.meta.env.VITE_API_URL || "http://localhost:8000",
+  TOKEN_KEY = "disasterrelief_token",
+  ROLE_KEY = "disasterrelief_role";
 const nav: Record<Role, string[]> = {
   "Field Worker": [
     "Dashboard",
@@ -102,6 +105,7 @@ const nav: Record<Role, string[]> = {
     "Reports",
     "Resources",
     "Allocation",
+    "Completed Problems",
     "Analytics",
     "Messages",
     "Activity",
@@ -117,7 +121,25 @@ const nav: Record<Role, string[]> = {
     "Messages",
   ],
 };
-
+async function api(path: string, options: RequestInit = {}) {
+  const token = localStorage.getItem(TOKEN_KEY),
+    role = localStorage.getItem(ROLE_KEY);
+  const h = new Headers(options.headers || {});
+  if (options.body && typeof options.body === "string")
+    h.set("Content-Type", "application/json");
+  if (token)
+    h.set("Authorization", `${role === "Admin" ? "Admin" : "Bearer"} ${token}`);
+  const r = await fetch(`${API}${path}`, { ...options, headers: h });
+  const t = await r.text();
+  let d: any = {};
+  try {
+    d = t ? JSON.parse(t) : {};
+  } catch {
+    d = { detail: t };
+  }
+  if (!r.ok) throw Error(d.detail || "Request failed");
+  return d;
+}
 declare global {
   interface Window {
     L: any;
@@ -133,71 +155,38 @@ const loadLeaflet = () =>
     css.rel = "stylesheet";
     css.href = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css";
     document.head.appendChild(css);
-    const script = document.createElement("script");
-    script.src = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js";
-    script.onload = () => resolve(window.L);
-    script.onerror = reject;
-    document.body.appendChild(script);
+    const s = document.createElement("script");
+    s.src = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js";
+    s.onload = () => resolve(window.L);
+    s.onerror = reject;
+    document.body.appendChild(s);
   });
-
-async function api(path: string, options: RequestInit = {}) {
-  const token = localStorage.getItem(TOKEN_KEY);
-  const role = localStorage.getItem(ROLE_KEY);
-  const headers = new Headers(options.headers || {});
-  if (
-    !headers.has("Content-Type") &&
-    options.body &&
-    typeof options.body === "string"
-  )
-    headers.set("Content-Type", "application/json");
-  if (token)
-    headers.set(
-      "Authorization",
-      `${role === "Admin" ? "Admin" : "Bearer"} ${token}`,
-    );
-  const res = await fetch(`${API}${path}`, { ...options, headers });
-  const text = await res.text();
-  let data: any = {};
-  try {
-    data = text ? JSON.parse(text) : {};
-  } catch {
-    data = { detail: text };
-  }
-  if (!res.ok) throw new Error(data.detail || "Request failed");
-  return data;
-}
-
 function RealMap({
   reports,
   onSelect,
-  center,
 }: {
   reports: Incident[];
   onSelect?: (r: Incident) => void;
-  center?: [number, number];
 }) {
-  const ref = useRef<HTMLDivElement>(null);
-  const mapRef = useRef<any>(null);
+  const ref = useRef<HTMLDivElement>(null),
+    map = useRef<any>(null);
   useEffect(() => {
     let cancelled = false;
     loadLeaflet()
       .then((L: any) => {
         if (cancelled || !ref.current) return;
-        if (!mapRef.current) {
-          mapRef.current = L.map(ref.current).setView(
-            center ||
-              (reports[0] ? [reports[0].lat, reports[0].lng] : [15.5, 78.5]),
+        if (!map.current) {
+          map.current = L.map(ref.current).setView(
+            reports[0] ? [reports[0].lat, reports[0].lng] : [15.5, 78.5],
             reports.length ? 6 : 5,
           );
           L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
             attribution: "&copy; OpenStreetMap contributors",
-          }).addTo(mapRef.current);
-        } else if (center) {
-          mapRef.current.setView(center, Math.max(mapRef.current.getZoom(), 6));
+          }).addTo(map.current);
         }
         const layer =
-          mapRef.current._drMarkers ||
-          (mapRef.current._drMarkers = L.layerGroup().addTo(mapRef.current));
+          map.current._drMarkers ||
+          (map.current._drMarkers = L.layerGroup().addTo(map.current));
         layer.clearLayers();
         reports.forEach((r) => {
           const icon = L.divIcon({
@@ -208,7 +197,7 @@ function RealMap({
           });
           const m = L.marker([r.lat, r.lng], { icon }).addTo(layer);
           m.bindPopup(
-            `<b>${r.area}</b><br>${r.severity} · score ${r.score}/100<br><span>${r.population} people affected</span><br><span>GPS: ${r.lat.toFixed(5)}, ${r.lng.toFixed(5)}</span>`,
+            `<b>${r.area}</b><br>${r.severity} · ${r.status}<br>${r.population} people affected<br>Score ${r.score}/100`,
           );
           m.on("click", () => onSelect?.(r));
         });
@@ -217,147 +206,65 @@ function RealMap({
     return () => {
       cancelled = true;
     };
-  }, [reports, center?.[0], center?.[1]]);
+  }, [reports, onSelect]);
   useEffect(
     () => () => {
       try {
-        mapRef.current?.remove();
+        map.current?.remove();
       } catch {}
     },
     [],
   );
   return <div ref={ref} className="real-map-canvas" />;
 }
-
 function App() {
-  const [route, setRoute] = useState<Route>("landing");
-  const [role, setRole] = useState<Role>("Field Worker");
-  const [page, setPage] = useState<Page>("Dashboard");
-  const [dark, setDark] = useState(
-    localStorage.getItem("disasterrelief_theme") !== "light",
-  );
-  const [user, setUser] = useState<User | null>(null);
-  const [booting, setBooting] = useState(true);
-  const [notices, setNotices] = useState<Notice[]>([]);
-  const [showNotice, setShowNotice] = useState(false);
-  const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
-  const [messageRefresh, setMessageRefresh] = useState(0);
-
+  const [route, setRoute] = useState<Route>("landing"),
+    [role, setRole] = useState<Role>("Field Worker"),
+    [page, setPage] = useState("Dashboard"),
+    [dark, setDark] = useState(
+      localStorage.getItem("disasterrelief_theme") !== "light",
+    ),
+    [user, setUser] = useState<User | null>(null),
+    [boot, setBoot] = useState(true),
+    [notices, setNotices] = useState<Notice[]>([]),
+    [showNotice, setShowNotice] = useState(false),
+    [logoutOpen, setLogoutOpen] = useState(false),
+    [refresh, setRefresh] = useState(0);
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? "dark" : "light";
     localStorage.setItem("disasterrelief_theme", dark ? "dark" : "light");
   }, [dark]);
-
   useEffect(() => {
-    history.replaceState({ route: "landing" }, "", location.href);
-    const onPop = (e: PopStateEvent) => {
-      if (!e.state?.route) {
-        history.pushState({ route: "landing" }, "", location.href);
-        setRoute("landing");
-        setUser(null);
-        return;
-      }
-      setRoute(e.state.route);
-      setRole(e.state.role || "Field Worker");
-      setPage(e.state.page || "Dashboard");
-    };
-    window.addEventListener("popstate", onPop);
-    const token = localStorage.getItem(TOKEN_KEY);
-    const savedRoute = sessionStorage.getItem("APP_ROUTE");
-    const savedPage = sessionStorage.getItem("APP_PAGE");
-
-    if (token && savedRoute === "app") {
+    const t = localStorage.getItem(TOKEN_KEY);
+    if (t)
       api("/auth/me")
         .then((u: User) => {
           setUser(u);
           setRole(u.role);
-
-          const validPage =
-            savedPage && nav[u.role]?.includes(savedPage)
-              ? savedPage
-              : nav[u.role][0];
-
-          setPage(validPage);
+          setPage(nav[u.role][0]);
           setRoute("app");
-
-          history.replaceState(
-            {
-              route: "app",
-              role: u.role,
-              page: validPage,
-            },
-            "",
-            location.href,
-          );
         })
         .catch(() => {
-          localStorage.removeItem(TOKEN_KEY);
-          sessionStorage.removeItem("APP_ROUTE");
-          sessionStorage.removeItem("APP_PAGE");
-          setRoute("landing");
+          localStorage.clear();
         })
-        .finally(() => setBooting(false));
-    } else {
-      setBooting(false);
-    }
-    return () => window.removeEventListener("popstate", onPop);
+        .finally(() => setBoot(false));
+    else setBoot(false);
   }, []);
-
   useEffect(() => {
     if (!user) return;
-    const load = () =>
+    const f = () =>
       api("/notifications")
         .then(setNotices)
         .catch(() => {});
-    load();
-    const timer = window.setInterval(load, 5000);
-    return () => window.clearInterval(timer);
-  }, [user, messageRefresh]);
-
-  useEffect(() => {
-    if (!showNotice) return;
-    const close = () => setShowNotice(false);
-    document.addEventListener("click", close);
-    return () => document.removeEventListener("click", close);
-  }, [showNotice]);
-
-  const go = (
-    nextRoute: Route,
-    nextPage?: string,
-    nextRole?: Role,
-    replace = false,
-  ) => {
-    const rr = nextRole || role;
-    const pp = nextPage || nav[rr][0];
-
-    setRoute(nextRoute);
-    setPage(pp);
-
-    if (nextRole) {
-      setRole(nextRole);
-    }
-
-    // Save current application page so browser refresh
-    // returns to the same page.
-    if (nextRoute === "app") {
-      sessionStorage.setItem("APP_ROUTE", "app");
-      sessionStorage.setItem("APP_PAGE", pp);
-    } else {
-      sessionStorage.removeItem("APP_ROUTE");
-      sessionStorage.removeItem("APP_PAGE");
-    }
-
-    const state = {
-      route: nextRoute,
-      role: rr,
-      page: pp,
-    };
-
-    if (replace) {
-      history.replaceState(state, "", location.href);
-    } else {
-      history.pushState(state, "", location.href);
-    }
+    f();
+    const t = setInterval(f, 5000);
+    return () => clearInterval(t);
+  }, [user, refresh]);
+  const go = (r: Route, p?: string, rr?: Role) => {
+    const nextRole = rr || role;
+    setRoute(r);
+    setRole(nextRole);
+    setPage(p || nav[nextRole][0]);
   };
   async function logout() {
     try {
@@ -366,12 +273,10 @@ function App() {
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(ROLE_KEY);
     setUser(null);
-    setShowNotice(false);
-    setShowLogoutConfirm(false);
-    go("landing", undefined, "Field Worker", true);
+    setLogoutOpen(false);
+    go("landing", "Dashboard", "Field Worker");
   }
-
-  if (booting)
+  if (boot)
     return (
       <div className="boot">
         <div className="bootmark">
@@ -405,7 +310,7 @@ function App() {
           setUser(u);
           setRole(u.role);
           setPage(nav[u.role][0]);
-          go("app", nav[u.role][0], u.role, true);
+          setRoute("app");
         }}
       />
     );
@@ -427,41 +332,14 @@ function App() {
         done={() => go("login", undefined, role)}
       />
     );
-
-  const adminCoordinator = role === "Admin" && page === "Coordinator Workspace";
-  const selectPage = (p: string) => {
-    setPage(p);
-
-    // Remember the current page for browser refresh.
-    sessionStorage.setItem("APP_ROUTE", "app");
-    sessionStorage.setItem("APP_PAGE", p);
-
-    history.pushState(
-      {
-        route: "app",
-        role,
-        page: p,
-      },
-      "",
-      location.href,
-    );
-  };
+  const select = (p: string) => setPage(p);
   const unread = notices.filter((n) => !n.read).length;
   return (
     <div className="app">
       <aside className="sidebar">
         <div className="brand">
           <div className="brandmark">
-            <img
-              src="/images/DisasterRelief.jpeg"
-              alt="DisasterRelief"
-              style={{
-                width: "100%",
-                height: "100%",
-                objectFit: "contain",
-                borderRadius: "8px",
-              }}
-            />
+            <ShieldCheck />
           </div>
           <div>
             <b>DisasterRelief</b>
@@ -477,7 +355,7 @@ function App() {
           {nav[role].map((x) => (
             <button
               key={x}
-              onClick={() => selectPage(x)}
+              onClick={() => select(x)}
               className={"nav " + (page === x ? "active" : "")}
             >
               {iconFor(x)}
@@ -502,10 +380,7 @@ function App() {
           <div className="actions">
             <button
               className="icon notify"
-              onClick={(e) => {
-                e.stopPropagation();
-                setShowNotice(!showNotice);
-              }}
+              onClick={() => setShowNotice(!showNotice)}
             >
               <Bell />
               <b>{unread}</b>
@@ -513,62 +388,45 @@ function App() {
             <button className="icon" onClick={() => setDark(!dark)}>
               {dark ? <Sun /> : <Moon />}
             </button>
-            <button className="profile" onClick={() => selectPage("Profile")}>
+            <button className="profile" onClick={() => select("Profile")}>
               <CircleUserRound />
               <span>{user?.username}</span>
             </button>
-            <button
-              className="logout"
-              onClick={() => setShowLogoutConfirm(true)}
-            >
+            <button className="logout" onClick={() => setLogoutOpen(true)}>
               Logout
             </button>
           </div>
           {showNotice && (
             <NotificationPanel
               notices={notices}
-              close={() => setShowNotice(false)}
               onRead={async (id) => {
-                try {
-                  await api(`/notifications/${id}/read`, { method: "POST" });
-                  setNotices((x) =>
-                    x.map((n) => (n.id === id ? { ...n, read: 1 } : n)),
-                  );
-                } catch {}
-              }}
-              onOpen={() => {
-                setShowNotice(false);
-                selectPage("Notifications");
+                await api(`/notifications/${id}/read`, { method: "POST" });
+                setRefresh((x) => x + 1);
               }}
             />
           )}
         </header>
-        {adminCoordinator ? (
-          <AdminCoordinatorWorkspace
-            refresh={() => setMessageRefresh((x) => x + 1)}
-          />
-        ) : role === "Field Worker" ? (
+        {role === "Field Worker" ? (
           <FieldWorker
             page={page}
             user={user!}
-            refresh={() => setMessageRefresh((x) => x + 1)}
+            refresh={() => setRefresh((x) => x + 1)}
           />
         ) : role === "Coordinator" ? (
           <Coordinator
             page={page}
             user={user!}
-            refresh={() => setMessageRefresh((x) => x + 1)}
+            refresh={() => setRefresh((x) => x + 1)}
           />
         ) : (
           <Admin
             page={page}
             user={user!}
-            selectPage={selectPage}
-            refresh={() => setMessageRefresh((x) => x + 1)}
+            refresh={() => setRefresh((x) => x + 1)}
           />
         )}
       </main>
-      {showLogoutConfirm && (
+      {logoutOpen && (
         <div className="modal-backdrop">
           <div className="confirm-modal">
             <h3>Logout</h3>
@@ -576,7 +434,7 @@ function App() {
             <div className="confirm-actions">
               <button
                 className="secondary"
-                onClick={() => setShowLogoutConfirm(false)}
+                onClick={() => setLogoutOpen(false)}
               >
                 Cancel
               </button>
@@ -590,68 +448,19 @@ function App() {
     </div>
   );
 }
-
-function NotificationPanel({
-  notices,
-  close,
-  onRead,
-  onOpen,
-}: {
-  notices: Notice[];
-  close: () => void;
-  onRead: (id: number) => void;
-  onOpen: () => void;
-}) {
-  return (
-    <div className="notification-panel" onClick={(e) => e.stopPropagation()}>
-      <div className="nphead">
-        <div>
-          <span className="eyebrow">INBOX</span>
-          <h3>New activity</h3>
-        </div>
-        <span>{notices.filter((n) => !n.read).length} unread</span>
-      </div>
-      {notices.length === 0 ? (
-        <div className="empty">You're all caught up.</div>
-      ) : (
-        notices.slice(0, 6).map((n) => (
-          <div className="notice" key={n.id}>
-            <div className="noticeicon">
-              <Bell size={16} />
-            </div>
-            <div>
-              <strong>{n.title}</strong>
-              <p>{n.body}</p>
-              <small>{new Date(n.created_at).toLocaleString()}</small>
-            </div>
-            <button onClick={() => onRead(n.id)}>
-              <Check />
-            </button>
-          </div>
-        ))
-      )}
-      <button className="open-inbox" onClick={onOpen}>
-        Open notification page <ChevronRight />
-      </button>
-    </div>
-  );
-}
-
 function iconFor(x: string) {
   const p = { size: 18 };
-  if (x.includes("Map")) return <MapPinned {...p} />;
-  if (x.includes("Report")) return <FileText {...p} />;
+  if (x.includes("Map") || x.includes("Area")) return <MapPinned {...p} />;
+  if (x.includes("Report") || x.includes("Problem")) return <FileText {...p} />;
   if (x.includes("Resource")) return <Boxes {...p} />;
   if (x.includes("Allocation")) return <PackageCheck {...p} />;
   if (x.includes("User")) return <Users {...p} />;
   if (x.includes("Role")) return <ShieldCheck {...p} />;
   if (x.includes("Health")) return <Activity {...p} />;
-  if (x.includes("Area")) return <HeartPulse {...p} />;
   if (x.includes("Message")) return <MessageSquare {...p} />;
   if (x.includes("Profile")) return <CircleUserRound {...p} />;
   return <LayoutDashboard {...p} />;
 }
-
 function Shell({
   dark,
   setDark,
@@ -666,7 +475,7 @@ function Shell({
       <header className="publicbar">
         <div className="brand">
           <div className="brandmark">
-            <img src="/images/DisasterRelief.jpeg" alt="DisasterRelief" />
+            <ShieldCheck />
           </div>
           <div>
             <b>DisasterRelief</b>
@@ -681,7 +490,6 @@ function Shell({
     </div>
   );
 }
-
 function Landing({
   dark,
   setDark,
@@ -727,7 +535,7 @@ function Landing({
               </div>
               <div>
                 <b>Coordinator</b>
-                <span>Monitor incidents, resources, maps and alerts.</span>
+                <span>Review reports, resources and emergency allocation.</span>
               </div>
               <ChevronRight />
             </button>
@@ -739,7 +547,7 @@ function Landing({
         <div className="landingvisual">
           <div className="radar">
             <div className="radarcore">
-              <img src="/images/DisasterRelief.jpeg" alt="DisasterRelief" />
+              <ShieldCheck />
             </div>
             <span className="r1" />
             <span className="r2" />
@@ -759,91 +567,6 @@ function Landing({
     </Shell>
   );
 }
-
-function passwordChecks(p: string) {
-  return {
-    length: p.length >= 8 && p.length <= 15,
-    upper: /[A-Z]/.test(p),
-    lower: /[a-z]/.test(p),
-    digit: /\d/.test(p),
-    special: /[^A-Za-z0-9]/.test(p),
-  };
-}
-function PasswordRules({ password }: { password: string }) {
-  const c = passwordChecks(password);
-  return (
-    <div className="password-rules">
-      <span className={c.length ? "ok" : ""}>✓ 8–15 characters</span>
-      <span className={c.upper ? "ok" : ""}>✓ At least one capital letter</span>
-      <span className={c.lower ? "ok" : ""}>
-        ✓ At least one small character
-      </span>
-      <span className={c.special ? "ok" : ""}>
-        ✓ At least one special character
-      </span>
-      <span className={c.digit ? "ok" : ""}>✓ At least one digit</span>
-    </div>
-  );
-}
-
-function PasswordField({
-  label,
-  value,
-  onChange,
-  autoComplete = "new-password",
-  required = true,
-  maxLength = 15,
-}: {
-  label: string;
-  value: string;
-  onChange: (value: string) => void;
-  autoComplete?: string;
-  required?: boolean;
-  maxLength?: number;
-}) {
-  const [show, setShow] = useState(false);
-  return (
-    <label className="password-field">
-      {label}
-      <div className="password-wrap">
-        <input
-          required={required}
-          maxLength={maxLength}
-          type={show ? "text" : "password"}
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          autoComplete={autoComplete}
-        />
-        <button
-          type="button"
-          className="password-toggle"
-          aria-label={show ? "Hide password" : "Show password"}
-          onClick={() => setShow(!show)}
-        >
-          {show ? <EyeOff size={16} /> : <Eye size={16} />}
-        </button>
-      </div>
-    </label>
-  );
-}
-
-function TimedMessage({
-  message,
-  type = "success",
-}: {
-  message: string;
-  type?: "success" | "error";
-}) {
-  const [visible, setVisible] = useState(!!message);
-  useEffect(() => {
-    setVisible(!!message);
-    if (!message) return;
-    const t = setTimeout(() => setVisible(false), 5000);
-    return () => clearTimeout(t);
-  }, [message]);
-  return visible && message ? <div className={type}>{message}</div> : null;
-}
-
 function Login({
   role,
   dark,
@@ -859,27 +582,28 @@ function Login({
   back: () => void;
   signup: () => void;
   forgot: () => void;
-  onLogin: (u: User) => void;
+  onLogin: (u: any) => void;
 }) {
-  const [u, setU] = useState("");
-  const [p, setP] = useState("");
-  const [err, setErr] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [u, setU] = useState(""),
+    [p, setP] = useState(""),
+    [err, setErr] = useState(""),
+    [busy, setBusy] = useState(false);
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    setErr("");
     setBusy(true);
+    setErr("");
     try {
-      const d =
-        role === "Admin"
-          ? await api("/auth/admin/login", {
-              method: "POST",
-              body: JSON.stringify({ username: u, password: p }),
-            })
-          : await api("/auth/login", {
-              method: "POST",
-              body: JSON.stringify({ role, identifier: u, password: p }),
-            });
+      const d = await api(
+        role === "Admin" ? "/auth/admin/login" : "/auth/login",
+        {
+          method: "POST",
+          body: JSON.stringify(
+            role === "Admin"
+              ? { username: u, password: p }
+              : { role, identifier: u, password: p },
+          ),
+        },
+      );
       localStorage.setItem(TOKEN_KEY, d.token);
       localStorage.setItem(ROLE_KEY, d.role);
       onLogin({
@@ -904,19 +628,14 @@ function Login({
             <ArrowLeft /> Back
           </button>
           <div className="authicon">
-            {role === "Admin" ? <LockKeyhole /> : <LogIn />}
+            <LockKeyhole />
           </div>
           <span className="eyebrow">{role.toUpperCase()} LOGIN</span>
           <h2>Welcome back</h2>
           <p>Sign in to access your authorized workspace.</p>
           <label>
             Username or email
-            <input
-              value={u}
-              onChange={(e) => setU(e.target.value)}
-              autoComplete="username"
-              required
-            />
+            <input value={u} onChange={(e) => setU(e.target.value)} required />
           </label>
           <PasswordField
             label="Password"
@@ -924,7 +643,7 @@ function Login({
             onChange={setP}
             autoComplete="current-password"
           />
-          {err && <div className="error">{err}</div>}
+          {err && <TimedMessage message={err} type="error" />}
           <button className="primary" disabled={busy}>
             {busy ? "Signing in…" : "Sign in"} <ChevronRight />
           </button>
@@ -943,7 +662,71 @@ function Login({
     </Shell>
   );
 }
-
+function passwordChecks(p: string) {
+  return {
+    length: p.length >= 8 && p.length <= 15,
+    upper: /[A-Z]/.test(p),
+    lower: /[a-z]/.test(p),
+    digit: /\d/.test(p),
+    special: /[^A-Za-z0-9]/.test(p),
+  };
+}
+function PasswordField({
+  label,
+  value,
+  onChange,
+  autoComplete = "new-password",
+}: {
+  label: string;
+  value: string;
+  onChange: (x: string) => void;
+  autoComplete?: string;
+}) {
+  const [show, setShow] = useState(false);
+  return (
+    <label className="password-field">
+      {label}
+      <div className="password-wrap">
+        <input
+          maxLength={15}
+          required
+          type={show ? "text" : "password"}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          autoComplete={autoComplete}
+        />
+        <button
+          type="button"
+          className="password-toggle"
+          onClick={() => setShow(!show)}
+        >
+          {show ? <EyeOff size={16} /> : <Eye size={16} />}
+        </button>
+      </div>
+    </label>
+  );
+}
+function PasswordRules({ password }: { password: string }) {
+  const c = passwordChecks(password);
+  return (
+    <div className="password-rules">
+      <span className={c.length ? "ok" : ""}>✓ 8–15 characters</span>
+      <span className={c.upper ? "ok" : ""}>✓ Capital</span>
+      <span className={c.lower ? "ok" : ""}>✓ Small</span>
+      <span className={c.special ? "ok" : ""}>✓ Special</span>
+      <span className={c.digit ? "ok" : ""}>✓ Digit</span>
+    </div>
+  );
+}
+function TimedMessage({
+  message,
+  type = "success",
+}: {
+  message: string;
+  type?: "success" | "error";
+}) {
+  return message ? <div className={type}>{message}</div> : null;
+}
 function Signup({
   dark,
   setDark,
@@ -955,35 +738,43 @@ function Signup({
   back: () => void;
   onDone: (r: Role) => void;
 }) {
-  const [role, setRole] = useState<Role>("Field Worker");
-  const [name, setName] = useState("");
-  const [username, setUsername] = useState("");
-  const [email, setEmail] = useState("");
-  const [phone, setPhone] = useState("");
-  const [password, setPassword] = useState("");
-  const [confirm, setConfirm] = useState("");
-  const [otp, setOtp] = useState("");
-  const [step, setStep] = useState(1);
-  const [err, setErr] = useState("");
-  const [busy, setBusy] = useState(false);
-  const valid =
-    Object.values(passwordChecks(password)).every(Boolean) &&
-    password === confirm;
+  const [role, setRole] = useState<Role>("Field Worker"),
+    [name, setName] = useState(""),
+    [username, setUsername] = useState(""),
+    [email, setEmail] = useState(""),
+    [phone, setPhone] = useState(""),
+    [password, setPassword] = useState(""),
+    [confirm, setConfirm] = useState(""),
+    [otp, setOtp] = useState(""),
+    [step, setStep] = useState(1),
+    [err, setErr] = useState(""),
+    [dev, setDev] = useState(""),
+    [busy, setBusy] = useState(false),
+    valid =
+      Object.values(passwordChecks(password)).every(Boolean) &&
+      password === confirm;
   async function request(e: React.FormEvent) {
     e.preventDefault();
-    setErr("");
     if (!valid) {
       setErr(
-        "Please complete every password requirement and make both passwords match.",
+        "Complete all password requirements and make both passwords match.",
       );
       return;
     }
     setBusy(true);
     try {
-      await api("/auth/signup/request-otp", {
+      const d = await api("/auth/signup/request-otp", {
         method: "POST",
-        body: JSON.stringify({ name, username, email, phone, role, password }),
+        body: JSON.stringify({
+          name,
+          username,
+          email,
+          phone,
+          role: role === "Field Worker" ? "field_worker" : "coordinator",
+          password,
+        }),
       });
+      setDev(d.dev_otp || "");
       setStep(2);
     } catch (e: any) {
       setErr(e.message);
@@ -993,7 +784,6 @@ function Signup({
   }
   async function verify(e: React.FormEvent) {
     e.preventDefault();
-    setErr("");
     setBusy(true);
     try {
       await api("/auth/signup/verify", {
@@ -1017,16 +807,10 @@ function Signup({
           <button type="button" className="back" onClick={back}>
             <ArrowLeft /> Back
           </button>
-          <div className="authicon">
-            <Phone />
-          </div>
           <span className="eyebrow">ACCOUNT CREATION</span>
           <h2>Create your account</h2>
           {step === 1 && (
             <>
-              <p>
-                OTP verification is mandatory before the account is created.
-              </p>
               <label>
                 Full name
                 <input
@@ -1044,7 +828,7 @@ function Signup({
                 />
               </label>
               <label>
-                Email address
+                Email
                 <input
                   required
                   type="email"
@@ -1053,10 +837,9 @@ function Signup({
                 />
               </label>
               <label>
-                Mobile number
+                Mobile
                 <input
                   required
-                  type="tel"
                   value={phone}
                   onChange={(e) => setPhone(e.target.value)}
                 />
@@ -1082,17 +865,22 @@ function Signup({
                 value={confirm}
                 onChange={setConfirm}
               />
-              {confirm && password !== confirm && (
-                <div className="error">Passwords do not match.</div>
-              )}
             </>
           )}
           {step === 2 && (
             <>
               <p>
-                We sent a verification code to <b>{email}</b>. Enter the code to
-                finish account creation.
+                Enter the verification code sent to <b>{email}</b>.
               </p>
+              {dev && (
+                <div className="auto-note">
+                  <ShieldCheck />
+                  <div>
+                    <b>Development OTP</b>
+                    <small>{dev}</small>
+                  </div>
+                </div>
+              )}
               <label>
                 Verification OTP
                 <input
@@ -1101,13 +889,12 @@ function Signup({
                   inputMode="numeric"
                   value={otp}
                   onChange={(e) => setOtp(e.target.value.replace(/\D/g, ""))}
-                  placeholder="6 digits"
                 />
               </label>
             </>
           )}
           {step === 3 && (
-            <TimedMessage message="Account verified and created successfully. Your password is stored securely and is never displayed to administrators." />
+            <TimedMessage message="Account created successfully." />
           )}
           {err && <TimedMessage message={err} type="error" />}
           {step < 3 ? (
@@ -1133,7 +920,6 @@ function Signup({
     </Shell>
   );
 }
-
 function Forgot({
   dark,
   setDark,
@@ -1145,42 +931,35 @@ function Forgot({
   back: () => void;
   done: () => void;
 }) {
-  const [email, setEmail] = useState("");
-  const [otp, setOtp] = useState("");
-  const [password, setPassword] = useState("");
-  const [confirm, setConfirm] = useState("");
-  const [step, setStep] = useState(1);
-  const [err, setErr] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [email, setEmail] = useState(""),
+    [otp, setOtp] = useState(""),
+    [password, setPassword] = useState(""),
+    [confirm, setConfirm] = useState(""),
+    [dev, setDev] = useState(""),
+    [step, setStep] = useState(1),
+    [err, setErr] = useState("");
   const valid =
     Object.values(passwordChecks(password)).every(Boolean) &&
     password === confirm;
-  async function request(e: React.FormEvent) {
+  async function req(e: React.FormEvent) {
     e.preventDefault();
-    setErr("");
-    setBusy(true);
     try {
-      await api("/auth/forgot/request-otp", {
+      const d = await api("/auth/forgot/request-otp", {
         method: "POST",
         body: JSON.stringify({ email }),
       });
+      setDev(d.dev_otp || "");
       setStep(2);
     } catch (e: any) {
       setErr(e.message);
-    } finally {
-      setBusy(false);
     }
   }
   async function reset(e: React.FormEvent) {
     e.preventDefault();
-    setErr("");
     if (!valid) {
-      setErr(
-        "Please complete all password requirements and make both passwords match.",
-      );
+      setErr("Invalid password or confirmation.");
       return;
     }
-    setBusy(true);
     try {
       await api("/auth/forgot/reset", {
         method: "POST",
@@ -1189,50 +968,45 @@ function Forgot({
       setStep(3);
     } catch (e: any) {
       setErr(e.message);
-    } finally {
-      setBusy(false);
     }
   }
   return (
     <Shell dark={dark} setDark={setDark}>
       <div className="authwrap">
-        <form className="authcard wide" onSubmit={step === 1 ? request : reset}>
+        <form className="authcard wide" onSubmit={step === 1 ? req : reset}>
           <button type="button" className="back" onClick={back}>
             <ArrowLeft /> Back
           </button>
-          <div className="authicon">
-            <LockKeyhole />
-          </div>
           <span className="eyebrow">PASSWORD RECOVERY</span>
           <h2>{step === 3 ? "Password changed" : "Forgot password"}</h2>
           {step === 1 && (
-            <>
-              <p>
-                Enter your registered email. We will send a verification OTP.
-              </p>
-              <label>
-                Email address
-                <input
-                  required
-                  type="email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                />
-              </label>
-            </>
+            <label>
+              Email
+              <input
+                required
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+              />
+            </label>
           )}
           {step === 2 && (
             <>
-              <p>
-                Enter the OTP sent to <b>{email}</b>, then choose a new
-                password.
-              </p>
+              <p>Enter the OTP and choose a new password.</p>
+              {dev && (
+                <div className="auto-note">
+                  <ShieldCheck />
+                  <div>
+                    <b>Development OTP</b>
+                    <small>{dev}</small>
+                  </div>
+                </div>
+              )}
               <label>
-                Verification OTP
+                OTP
                 <input
                   required
                   maxLength={6}
-                  inputMode="numeric"
                   value={otp}
                   onChange={(e) => setOtp(e.target.value.replace(/\D/g, ""))}
                 />
@@ -1251,21 +1025,16 @@ function Forgot({
             </>
           )}
           {step === 3 && (
-            <TimedMessage message="New password saved. The previous password cannot be viewed or used. You can now login with the new password." />
+            <TimedMessage message="Password updated successfully." />
           )}
           {err && <TimedMessage message={err} type="error" />}
           {step < 3 ? (
-            <button className="primary" disabled={busy}>
-              {busy
-                ? "Please wait…"
-                : step === 1
-                  ? "Send OTP"
-                  : "Verify OTP & change password"}{" "}
-              <ChevronRight />
+            <button className="primary">
+              {step === 1 ? "Send OTP" : "Reset password"} <ChevronRight />
             </button>
           ) : (
             <button type="button" className="primary" onClick={done}>
-              Back to login <LogIn />
+              Return to login <LogIn />
             </button>
           )}
         </form>
@@ -1273,88 +1042,44 @@ function Forgot({
     </Shell>
   );
 }
-
-function Profile({ user }: { user: User }) {
-  const [name, setName] = useState(user.name);
-  const [username, setUsername] = useState(user.username);
-  const [email, setEmail] = useState(user.email);
-  const [phone, setPhone] = useState(user.phone);
-  const [msg, setMsg] = useState("");
-  async function save(e: React.FormEvent) {
-    e.preventDefault();
-    try {
-      await api("/profile", {
-        method: "PUT",
-        body: JSON.stringify({ name, username, email, phone }),
-      });
-      setMsg("Profile updated successfully.");
-    } catch (e: any) {
-      setMsg(e.message);
-    }
-  }
+function NotificationPanel({
+  notices,
+  onRead,
+}: {
+  notices: Notice[];
+  onRead: (id: number) => void;
+}) {
   return (
-    <div className="content">
-      <div className="formhead">
-        <span className="eyebrow">PROFILE</span>
-        <h2>Welcome, {user.name}</h2>
-        <p>Your account information and role are shown below.</p>
+    <div className="notification-panel" onClick={(e) => e.stopPropagation()}>
+      <div className="nphead">
+        <div>
+          <span className="eyebrow">INBOX</span>
+          <h3>New activity</h3>
+        </div>
+        <span>{notices.filter((n) => !n.read).length} unread</span>
       </div>
-      <form className="profile-card" onSubmit={save}>
-        <div className="profile-avatar">
-          <CircleUserRound />
-        </div>
-        <div className="profile-grid">
-          <label>
-            Username
-            <input
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-            />
-          </label>
-          <label>
-            Mobile number
-            <input value={phone} onChange={(e) => setPhone(e.target.value)} />
-          </label>
-          <label>
-            Email address
-            <input value={email} onChange={(e) => setEmail(e.target.value)} />
-          </label>
-          <label>
-            Account type
-            <input value={user.role} disabled />
-          </label>
-          <label className="full">
-            Display name
-            <input value={name} onChange={(e) => setName(e.target.value)} />
-          </label>
-        </div>
-        {msg && <TimedMessage message={msg} />}
-        <button className="primary">Save profile</button>
-      </form>
+      {notices.length ? (
+        notices.slice(0, 6).map((n) => (
+          <div className="notice" key={n.id}>
+            <div className="noticeicon">
+              <Bell size={16} />
+            </div>
+            <div>
+              <strong>{n.title}</strong>
+              <p>{n.body}</p>
+              <small>{new Date(n.created_at).toLocaleString()}</small>
+            </div>
+            <button onClick={() => onRead(n.id)}>
+              <Check />
+            </button>
+          </div>
+        ))
+      ) : (
+        <div className="empty">You're all caught up.</div>
+      )}
     </div>
   );
 }
-
-function WelcomeBanner({ name }: { name: string }) {
-  const [show, setShow] = useState(true);
-  useEffect(() => {
-    const t = setTimeout(() => setShow(false), 5000);
-    return () => clearTimeout(t);
-  }, []);
-  return show ? (
-    <div className="welcome-banner">
-      <div>
-        <span className="eyebrow">WELCOME</span>
-        <h3>Welcome {name}</h3>
-        <p>Your DisasterRelief workspace is ready.</p>
-      </div>
-      <button onClick={() => setShow(false)}>
-        <X />
-      </button>
-    </div>
-  ) : null;
-}
-
 function FieldWorker({
   page,
   user,
@@ -1365,189 +1090,140 @@ function FieldWorker({
   refresh: () => void;
 }) {
   const [reports, setReports] = useState<Incident[]>([]);
+  const load = () =>
+    api("/reports")
+      .then(setReports)
+      .catch(() => {});
   useEffect(() => {
-    if (page === "My Reports" || page === "Dashboard")
-      api("/reports")
-        .then(setReports)
-        .catch(() => {});
-  }, [page]);
+    load();
+  }, [page, refresh]);
   if (page === "Profile") return <Profile user={user} />;
-  if (page === "Dashboard")
-    return (
-      <div className="content">
-        <WelcomeBanner name={user.name} />
-        <div className="headline">
-          <div>
-            <div className="live">
-              <span />
-              FIELD OPERATIONS
-            </div>
-            <h2>
-              Your reports.
-              <br />
-              <em>Verified at the source.</em>
-            </h2>
-            <p>
-              Every report requires GPS permission. Photos can be captured from
-              the device camera and coordinates are stored with the report.
-            </p>
-          </div>
-        </div>
-        <div className="metrics">
-          <div>
-            <span>MY REPORTS</span>
-            <strong>{reports.length}</strong>
-            <small>
-              <i /> Saved
-            </small>
-          </div>
-          <div>
-            <span>GPS VERIFIED</span>
-            <strong>{reports.length}</strong>
-            <small>
-              <i /> Location attached
-            </small>
-          </div>
-          <div>
-            <span>NEW ALERTS</span>
-            <strong>Live</strong>
-            <small className="danger">
-              <i /> Attention
-            </small>
-          </div>
-        </div>
-        <div className="panel info">
-          <MapPinned />
-          <div>
-            <b>Location verification is mandatory</b>
-            <p>
-              Allow browser location access before submitting. The server stores
-              the verified latitude/longitude and makes it available to the live
-              map.
-            </p>
-          </div>
-        </div>
-      </div>
-    );
-  if (page === "Submit Report")
-    return (
-      <ReportForm
-        onDone={() => {
-          refresh();
-        }}
-      />
-    );
-  if (page === "My Reports") return <ReportList reports={reports} />;
+  if (page === "Submit Report") return <ReportForm onDone={refresh} />;
+  if (page === "My Reports") return <ReportList reports={reports} editable />;
   if (page === "Notifications") return <UserNotifications />;
-  if (page === "Assigned Tasks")
-    return (
-      <Empty
-        title="Assigned Tasks"
-        text="Tasks assigned by the coordinator or administrator will appear here."
-      />
-    );
+  if (page === "Dashboard")
+    return <FieldDashboard reports={reports} user={user} />;
   return (
     <Empty
       title={page}
-      text="This field-worker module is connected to the same secure account architecture."
+      text="This field-worker module is connected to verified reports and coordinator decisions."
     />
   );
 }
-
+function FieldDashboard({
+  reports,
+  user,
+}: {
+  reports: Incident[];
+  user: User;
+}) {
+  const pending = reports.filter((r) =>
+      ["PENDING", "ESCALATED"].includes(r.status),
+    ).length,
+    completed = reports.filter((r) => r.status === "COMPLETED").length;
+  return (
+    <div className="content">
+      <WelcomeBanner name={user.name} />
+      <div className="headline">
+        <div>
+          <div className="live">
+            <span />
+            FIELD OPERATIONS
+          </div>
+          <h2>
+            Your reports.
+            <br />
+            <em>Verified at the source.</em>
+          </h2>
+          <p>
+            Track every submission from pending review through approval and
+            completion.
+          </p>
+        </div>
+      </div>
+      <div className="metrics">
+        <div>
+          <span>MY REPORTS</span>
+          <strong>{reports.length}</strong>
+        </div>
+        <div>
+          <span>PENDING</span>
+          <strong>{pending}</strong>
+        </div>
+        <div>
+          <span>COMPLETED</span>
+          <strong>{completed}</strong>
+        </div>
+        <div>
+          <span>GPS VERIFIED</span>
+          <strong>{reports.length}</strong>
+        </div>
+      </div>
+      <div className="panel info">
+        <MapPinned />
+        <div>
+          <b>Location verification is mandatory</b>
+          <p>
+            Every report stores verified GPS coordinates and remains pending
+            until a coordinator reviews it.
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
 function ReportForm({ onDone }: { onDone: () => void }) {
-  const [gps, setGps] = useState<{ lat: number; lng: number } | null>(null);
-  const [gpsError, setGpsError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [saved, setSaved] = useState(false);
-  const [photo, setPhoto] = useState<string>("");
-  const [cameraOpen, setCameraOpen] = useState(false);
-  const video = useRef<HTMLVideoElement>(null);
-  const stream = useRef<MediaStream | null>(null);
-  const [form, setForm] = useState({
-    area: "",
-    population: "",
-    food: "",
-    water: "",
-    medical: "",
-    emergency_type: "Flood",
-    description: "",
-  });
+  const [gps, setGps] = useState<any>(null),
+    [err, setErr] = useState(""),
+    [busy, setBusy] = useState(false),
+    [photo, setPhoto] = useState(""),
+    [saved, setSaved] = useState(false),
+    [form, setForm] = useState({
+      area: "",
+      population: "",
+      food: "",
+      water: "",
+      medical: "",
+      emergency_type: "Flood",
+      description: "",
+    });
   const locate = () => {
-    setGpsError("");
-    if (!navigator.geolocation) {
-      setGpsError("This browser does not support GPS location.");
-      return;
-    }
     setBusy(true);
-    navigator.geolocation.getCurrentPosition(
+    navigator.geolocation?.getCurrentPosition(
       (p) => {
         setGps({ lat: p.coords.latitude, lng: p.coords.longitude });
         setBusy(false);
       },
       () => {
+        setErr("GPS permission is required.");
         setBusy(false);
-        setGpsError(
-          "Location permission is required. Allow location access and try again.",
-        );
       },
       { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 },
     );
   };
-  const photoFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const file = (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
     if (!f) return;
     const r = new FileReader();
     r.onload = () => setPhoto(String(r.result));
     r.readAsDataURL(f);
   };
-  const startCamera = async () => {
-    try {
-      stream.current = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "environment" },
-        audio: false,
-      });
-      setCameraOpen(true);
-      setTimeout(() => {
-        if (video.current) video.current.srcObject = stream.current;
-      }, 50);
-    } catch {
-      setGpsError(
-        "Camera permission was not granted. You can still choose a photo from the device.",
-      );
-    }
-  };
-  const stopCamera = () => {
-    stream.current?.getTracks().forEach((t) => t.stop());
-    stream.current = null;
-    setCameraOpen(false);
-  };
-  const capture = () => {
-    if (!video.current) return;
-    const c = document.createElement("canvas");
-    c.width = video.current.videoWidth;
-    c.height = video.current.videoHeight;
-    c.getContext("2d")?.drawImage(video.current, 0, 0);
-    setPhoto(c.toDataURL("image/jpeg", 0.82));
-    stopCamera();
-  };
-  useEffect(() => () => stopCamera(), []);
-  const submit = async (e: React.FormEvent) => {
+  async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!gps) {
-      setGpsError("You must allow GPS location before submitting.");
+      setErr("Allow GPS before submitting.");
       return;
     }
     setBusy(true);
-    setGpsError("");
     try {
       await api("/reports", {
         method: "POST",
         body: JSON.stringify({
           area: form.area,
           people_affected: Number(form.population),
-          food: Number(form.food),
-          water: Number(form.water),
-          medical: Number(form.medical),
+          food: Number(form.food || 0),
+          water: Number(form.water || 0),
+          medical: Number(form.medical || 0),
           emergency_type: form.emergency_type,
           description: form.description,
           latitude: gps.lat,
@@ -1556,21 +1232,30 @@ function ReportForm({ onDone }: { onDone: () => void }) {
         }),
       });
       setSaved(true);
+      setErr("");
       onDone();
+      setForm({
+        area: "",
+        population: "",
+        food: "",
+        water: "",
+        medical: "",
+        emergency_type: "Flood",
+        description: "",
+      });
+      setGps(null);
     } catch (e: any) {
-      setGpsError(e.message);
+      setErr(e.message);
     } finally {
       setBusy(false);
     }
-  };
+  }
   return (
     <div className="content">
       <div className="formhead">
         <span className="eyebrow">FIELD REPORT</span>
         <h2>Submit affected-area report</h2>
-        <p>
-          GPS, time and optional camera/photo evidence travel with the report.
-        </p>
+        <p>GPS, time and optional evidence travel with the report.</p>
       </div>
       <form className="reportform" onSubmit={submit}>
         <div className="gpsbox">
@@ -1584,10 +1269,10 @@ function ReportForm({ onDone }: { onDone: () => void }) {
                 ? `Location verified · ${gps.lat.toFixed(5)}, ${gps.lng.toFixed(5)}`
                 : "Location not verified"}
             </span>
-            {gpsError && <small className="errorText">{gpsError}</small>}
+            {err && <small className="errorText">{err}</small>}
           </div>
           <button type="button" onClick={locate} disabled={busy}>
-            {busy ? "Checking…" : gps ? "Recheck GPS" : "Allow location"}
+            {gps ? "Recheck GPS" : "Allow location"}
           </button>
         </div>
         <div className="formgrid">
@@ -1597,7 +1282,6 @@ function ReportForm({ onDone }: { onDone: () => void }) {
               required
               value={form.area}
               onChange={(e) => setForm({ ...form, area: e.target.value })}
-              placeholder="Affected city / village / town"
             />
           </label>
           <label>
@@ -1611,7 +1295,7 @@ function ReportForm({ onDone }: { onDone: () => void }) {
             />
           </label>
           <label>
-            Food required (packets)
+            Food required
             <input
               type="number"
               min="0"
@@ -1659,86 +1343,84 @@ function ReportForm({ onDone }: { onDone: () => void }) {
           <textarea
             value={form.description}
             onChange={(e) => setForm({ ...form, description: e.target.value })}
-            placeholder="What happened, injuries, urgent needs, road/access conditions…"
           />
         </label>
         <div className="evidence">
           <div>
-            <span className="eyebrow">PHOTO / CAMERA EVIDENCE</span>
+            <span className="eyebrow">PHOTO EVIDENCE</span>
             <h3>Attach field evidence</h3>
-            <p>Choose an image or open the live camera.</p>
           </div>
-          <div className="evidence-actions">
-            <label className="secondary">
-              <ImagePlus /> Choose photo
-              <input
-                hidden
-                type="file"
-                accept="image/*"
-                capture="environment"
-                onChange={photoFile}
-              />
-            </label>
-            <button type="button" className="secondary" onClick={startCamera}>
-              <Camera /> Live camera
-            </button>
-          </div>
+          <label className="secondary">
+            <ImagePlus /> Choose photo
+            <input hidden type="file" accept="image/*" onChange={file} />
+          </label>
           {photo && (
-            <img
-              className="photo-preview"
-              src={photo}
-              alt="Report evidence preview"
-            />
-          )}
-          {cameraOpen && (
-            <div className="camera-box">
-              <video ref={video} autoPlay playsInline />
-              <div>
-                <button type="button" className="secondary" onClick={capture}>
-                  <Camera /> Capture
-                </button>
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={stopCamera}
-                >
-                  Close
-                </button>
-              </div>
-            </div>
+            <img className="photo-preview" src={photo} alt="evidence" />
           )}
         </div>
         <div className="submitrow">
           <span>
-            <ShieldCheck /> GPS and report validation run before save.
+            <ShieldCheck /> Report remains pending until coordinator review.
           </span>
           <button className="primary" disabled={!gps || busy}>
             Submit verified report <Send />
           </button>
         </div>
         {saved && (
-          <TimedMessage message="Report accepted. Coordinator and admin notifications were created." />
+          <TimedMessage message="Report submitted and is now pending coordinator approval." />
         )}
       </form>
     </div>
   );
 }
-
-function ReportList({ reports }: { reports: Incident[] }) {
+function ReportList({
+  reports,
+  editable = false,
+}: {
+  reports: Incident[];
+  editable?: boolean;
+}) {
+  const [items, setItems] = useState(reports);
+  useEffect(() => setItems(reports), [reports]);
+  async function del(id: string) {
+    if (!confirm("Delete this pending report?")) return;
+    try {
+      await api(`/reports/${id}`, { method: "DELETE" });
+      setItems((x) => x.filter((r) => r.id !== id));
+    } catch (e: any) {
+      alert(e.message);
+    }
+  }
   return (
     <div className="content">
       <div className="formhead">
         <span className="eyebrow">MY REPORTS</span>
         <h2>Submitted reports</h2>
+        <p>
+          Approved, rejected and completed reports are locked. Only pending
+          reports can be changed.
+        </p>
       </div>
       <div className="problem-list">
-        {reports.length === 0 ? (
+        {items.length ? (
+          items.map((r) => (
+            <ProblemCard
+              key={r.id}
+              report={r}
+              actions={
+                editable && r.status === "PENDING" ? (
+                  <button className="danger-btn" onClick={() => del(r.id)}>
+                    <Trash2 />
+                  </button>
+                ) : null
+              }
+            />
+          ))
+        ) : (
           <Empty
             title="No reports yet"
             text="Your verified field submissions will appear here."
           />
-        ) : (
-          reports.map((r) => <ProblemCard key={r.id} report={r} />)
         )}
       </div>
     </div>
@@ -1746,23 +1428,20 @@ function ReportList({ reports }: { reports: Incident[] }) {
 }
 function ProblemCard({
   report,
-  compact = false,
-  onClick,
+  actions,
+  review,
 }: {
   report: Incident;
-  compact?: boolean;
-  onClick?: () => void;
+  actions?: React.ReactNode;
+  review?: boolean;
 }) {
   return (
-    <article
-      id={"problem-" + report.id}
-      className={"problem-card " + report.severity.toLowerCase()}
-      onClick={onClick}
-    >
+    <article className={"problem-card " + report.severity.toLowerCase()}>
       <div className="problem-top">
         <span className={"badge " + report.severity.toLowerCase()}>
           {report.severity}
         </span>
+        <span className="status-badge">{report.status}</span>
         <small>{new Date(report.time).toLocaleString()}</small>
       </div>
       <h3>{report.area}</h3>
@@ -1781,20 +1460,35 @@ function ProblemCard({
           <b>{report.medical}</b>Medical
         </span>
       </div>
-      {!compact && (
-        <div className="problem-bottom">
-          <span>
-            Need score <b>{report.score}/100</b>
-          </span>
-          <span>
-            {report.lat.toFixed(4)}, {report.lng.toFixed(4)}
-          </span>
+      <div className="problem-bottom">
+        <span>
+          Need score <b>{report.score}/100</b>
+        </span>
+        <span>
+          {report.lat.toFixed(4)}, {report.lng.toFixed(4)}
+        </span>
+      </div>
+      {report.status === "ESCALATED" && (
+        <div className="auto-note">
+          <AlertTriangle />
+          <div>
+            <b>Escalated</b>
+            <small>
+              Current coordinator has insufficient resources; another
+              coordinator was notified.
+            </small>
+          </div>
         </div>
       )}
+      {report.status === "REJECTED" && (
+        <div className="rejection-note">
+          Rejected: {report.rejection_reason}
+        </div>
+      )}
+      {actions && <div className="card-actions">{actions}</div>}
     </article>
   );
 }
-
 function UserNotifications() {
   const [items, setItems] = useState<Notice[]>([]);
   useEffect(() => {
@@ -1807,33 +1501,26 @@ function UserNotifications() {
       <div className="formhead">
         <span className="eyebrow">NOTIFICATIONS</span>
         <h2>Notification center</h2>
-        <p>Messages, new reports and operational alerts stay here.</p>
       </div>
-      <div className="notice-list">
-        {items.length === 0 ? (
-          <Empty title="No notifications" text="You are all caught up." />
-        ) : (
-          items.map((n) => (
-            <div
-              className={"notice-full " + (!n.read ? "unread" : "")}
-              key={n.id}
-            >
-              <div className="noticeicon">
-                <Bell />
-              </div>
-              <div>
-                <b>{n.title}</b>
-                <p>{n.body}</p>
-                <small>{new Date(n.created_at).toLocaleString()}</small>
-              </div>
+      {items.length ? (
+        items.map((n) => (
+          <div className="notice-full" key={n.id}>
+            <div className="noticeicon">
+              <Bell />
             </div>
-          ))
-        )}
-      </div>
+            <div>
+              <b>{n.title}</b>
+              <p>{n.body}</p>
+              <small>{new Date(n.created_at).toLocaleString()}</small>
+            </div>
+          </div>
+        ))
+      ) : (
+        <Empty title="No notifications" text="You are all caught up." />
+      )}
     </div>
   );
 }
-
 function Coordinator({
   page,
   user,
@@ -1843,88 +1530,96 @@ function Coordinator({
   user: User;
   refresh: () => void;
 }) {
-  const [reports, setReports] = useState<Incident[]>([]);
-  const [resources, setResources] = useState<Resource[]>([]);
+  const [reports, setReports] = useState<Incident[]>([]),
+    [resources, setResources] = useState<Resource[]>([]);
+  const load = () =>
+    Promise.all([api("/reports"), api("/resources")])
+      .then(([r, s]) => {
+        setReports(r);
+        setResources(s);
+      })
+      .catch(() => {});
   useEffect(() => {
-    const load = () => {
-      api("/reports")
-        .then(setReports)
-        .catch(() => {});
-      api("/resources")
-        .then(setResources)
-        .catch(() => {});
-    };
     load();
     const t = setInterval(load, 5000);
     return () => clearInterval(t);
-  }, []);
-  const selectedPage = page;
+  }, [refresh]);
   if (page === "Profile") return <Profile user={user} />;
   if (page === "Resources")
     return <Resources resources={resources} refresh={refresh} />;
   if (page === "Notifications") return <UserNotifications />;
   if (page === "Messages") return <Messages />;
+  if (page === "Completed Problems")
+    return <CompletedProblems reports={reports} />;
   if (page === "Reports" || page === "Affected Areas")
-    return <ReportsBoard reports={reports} />;
-  if (page === "Live Map" || page === "Operations" || page === "Dashboard")
+    return <ReportsBoard reports={reports} review />;
+  if (page === "Live Map")
     return (
       <CoordinatorDashboard
         reports={reports}
         resources={resources}
-        page={page}
-        userName={user.name}
+        user={user}
+        refresh={refresh}
+        mapOnly
       />
     );
   if (page === "Allocation")
-    return <Allocation reports={reports} resources={resources} />;
+    return (
+      <Allocation reports={reports} resources={resources} refresh={refresh} />
+    );
   if (page === "Analytics") return <Analytics reports={reports} />;
+  if (page === "Operations" || page === "Activity" || page === "Dashboard")
+    return (
+      <CoordinatorDashboard
+        reports={reports}
+        resources={resources}
+        user={user}
+        refresh={refresh}
+      />
+    );
   return (
     <Empty
-      title={selectedPage}
-      text="Coordinator operations are linked to live field reports and resource data."
+      title={page}
+      text="Coordinator operations are linked to live field reports and resources."
     />
   );
 }
-
 function CoordinatorDashboard({
   reports,
   resources,
-  page,
-  userName,
+  user,
+  refresh,
+  mapOnly = false,
 }: {
   reports: Incident[];
   resources: Resource[];
-  page: string;
-  userName: string;
+  user: User;
+  refresh: () => void;
+  mapOnly?: boolean;
 }) {
-  const [selected, setSelected] = useState<Incident | null>(reports[0] || null);
+  const [selected, setSelected] = useState<Incident | null>(null),
+    pending = reports.filter((r) =>
+      ["PENDING", "ESCALATED"].includes(r.status),
+    ),
+    completed = reports.filter((r) => r.status === "COMPLETED");
   useEffect(() => {
-    if (reports.length && !selected) setSelected(reports[0]);
+    if (!selected && pending[0]) setSelected(pending[0]);
   }, [reports]);
-  useEffect(() => {
-    if (selected)
-      document
-        .getElementById(`problem-${selected.id}`)
-        ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-  }, [selected]);
-  const total = reports.reduce((a, b) => a + b.population, 0);
   return (
     <div className="content">
-      <WelcomeBanner name={userName} />
+      <WelcomeBanner name={user.name} />
       <div className="headline">
         <div>
           <div className="live">
             <span />
-            LIVE OPERATIONS
+            COORDINATOR OPERATIONS
           </div>
           <h2>
-            {page === "Live Map"
-              ? "Verified affected areas"
-              : "Disaster response center"}
+            {mapOnly ? "Live affected-area map" : "Disaster response center"}
           </h2>
           <p>
-            Every verified field report becomes a problem box and a live map
-            point. Select a point to open the matching problem.
+            Pending problems stay on the dashboard. A coordinator must approve
+            or reject each problem before allocation.
           </p>
         </div>
         <span className="livebtn on">
@@ -1933,33 +1628,37 @@ function CoordinatorDashboard({
       </div>
       <div className="metrics">
         <div>
-          <span>ACTIVE AREAS</span>
-          <strong>{reports.length}</strong>
-          <small>
-            <i /> Live monitoring
+          <span>PENDING PROBLEMS</span>
+          <strong>{pending.length}</strong>
+          <small className="danger">
+            <i />
+            Needs decision
           </small>
         </div>
         <div>
-          <span>CRITICAL AREAS</span>
+          <span>COMPLETED PROBLEMS</span>
+          <strong>{completed.length}</strong>
+          <small>
+            <i />
+            Closed
+          </small>
+        </div>
+        <div>
+          <span>CRITICAL</span>
           <strong>
-            {reports.filter((x) => x.severity === "CRITICAL").length}
+            {pending.filter((r) => r.severity === "CRITICAL").length}
           </strong>
           <small className="danger">
-            <i /> Immediate attention
-          </small>
-        </div>
-        <div>
-          <span>PEOPLE AFFECTED</span>
-          <strong>{total.toLocaleString()}</strong>
-          <small>
-            <i /> Verified reports
+            <i />
+            Immediate
           </small>
         </div>
         <div>
           <span>RESOURCES</span>
-          <strong>{resources.length}</strong>
+          <strong>{resources.filter((r) => r.quantity > 0).length}</strong>
           <small>
-            <i /> Coordinator entered
+            <i />
+            Available stock
           </small>
         </div>
       </div>
@@ -1968,80 +1667,177 @@ function CoordinatorDashboard({
           <div className="panelhead">
             <div>
               <span className="eyebrow">REAL-TIME MAP</span>
-              <h3>Verified affected areas</h3>
-            </div>
-            <div className="legend">
-              <span className="critical" />
-              Critical <span className="high" />
-              High <span className="medium" />
-              Medium
+              <h3>Pending and escalated problems</h3>
             </div>
           </div>
           <div className="real-map">
-            <RealMap
-              reports={reports}
-              center={selected ? [selected.lat, selected.lng] : undefined}
-              onSelect={setSelected}
-            />
-          </div>
-          <div className="mapfoot">
-            <span>
-              <i />
-              GPS-verified markers · {reports.length} points
-            </span>
-            <span>Click marker → matching problem box</span>
+            <RealMap reports={pending} onSelect={setSelected} />
           </div>
         </div>
         <div className="panel problem-column">
           <div className="panelhead">
             <div>
-              <span className="eyebrow">LIVE PROBLEMS</span>
-              <h3>One box per submission</h3>
-            </div>
-            <div className="arrows">
-              <button
-                onClick={() => {
-                  const i = reports.findIndex((r) => r.id === selected?.id);
-                  setSelected(
-                    reports[(i - 1 + reports.length) % reports.length],
-                  );
-                }}
-              >
-                <ArrowLeft />
-              </button>
-              <button
-                onClick={() => {
-                  const i = reports.findIndex((r) => r.id === selected?.id);
-                  setSelected(reports[(i + 1) % reports.length]);
-                }}
-              >
-                <ArrowRight />
-              </button>
+              <span className="eyebrow">PENDING REVIEW</span>
+              <h3>Approve or reject</h3>
             </div>
           </div>
           <div className="problem-scroll">
-            {reports.map((r) => (
-              <ProblemCard
-                key={r.id}
-                report={r}
-                compact
-                onClick={() => setSelected(r)}
+            {pending.length ? (
+              pending.map((r) => (
+                <ReviewCard key={r.id} report={r} refresh={refresh} />
+              ))
+            ) : (
+              <Empty
+                title="No pending problems"
+                text="New field reports will appear here."
               />
-            ))}
+            )}
           </div>
         </div>
       </div>
     </div>
   );
 }
-
-function ReportsBoard({ reports }: { reports: Incident[] }) {
+function ReviewCard({
+  report,
+  refresh,
+}: {
+  report: Incident;
+  refresh: () => void;
+}) {
+  const [busy, setBusy] = useState(false),
+    [reject, setReject] = useState(""),
+    [result, setResult] = useState<any>(null);
+  async function act(decision: string) {
+    if (decision === "reject" && !reject.trim()) {
+      alert("Enter a rejection reason.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const d = await api(`/reports/${report.id}/review`, {
+        method: "PUT",
+        body: JSON.stringify({ decision, rejection_reason: reject }),
+      });
+      setResult(d);
+      refresh();
+    } catch (e: any) {
+      alert(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="review-card">
+      <ProblemCard report={report} />
+      {(report.status === "PENDING" || report.status === "ESCALATED") && (
+        <div className="review-actions">
+          <button
+            className="primary"
+            disabled={busy}
+            onClick={() => act("approve")}
+          >
+            <Check /> Approve
+          </button>
+          <button
+            className="danger-outline"
+            disabled={busy}
+            onClick={() => act("reject")}
+          >
+            <X /> Reject
+          </button>
+        </div>
+      )}
+      {report.status === "ESCALATED" && (
+        <div className="auto-note">
+          <AlertTriangle />
+          <div>
+            <b>Escalated for resources</b>
+            <small>
+              This coordinator can review it again after reassignment.
+            </small>
+          </div>
+        </div>
+      )}
+      {result?.allocation && <AllocationPreview report={result} />}
+    </div>
+  );
+}
+function AllocationPreview({ report }: { report: any }) {
+  const plan =
+    typeof report.allocation === "string"
+      ? JSON.parse(report.allocation)
+      : report.allocation;
+  return (
+    <div className="allocation-preview">
+      <b>Resource check: {report.resource_status}</b>
+      {Object.entries(plan || {}).map(([k, v]: any) => (
+        <span key={k}>
+          {k}: {v.covered}/{v.required} covered · shortage {v.shortage}
+        </span>
+      ))}
+      {report.status === "APPROVED" && (
+        <button
+          className="secondary"
+          onClick={async () => {
+            try {
+              await api(`/reports/${report.id}/complete`, {
+                method: "POST",
+                body: JSON.stringify({
+                  note: "Resources distributed by coordinator.",
+                }),
+              });
+              location.reload();
+            } catch (e: any) {
+              alert(e.message);
+            }
+          }}
+        >
+          <PackageCheck /> Distribute & Complete
+        </button>
+      )}
+    </div>
+  );
+}
+function CompletedProblems({ reports }: { reports: Incident[] }) {
+  const done = reports.filter((r) =>
+    ["COMPLETED", "REJECTED"].includes(r.status),
+  );
+  return (
+    <div className="content">
+      <div className="formhead">
+        <span className="eyebrow">COMPLETED PROBLEMS</span>
+        <h2>Completion history</h2>
+        <p>
+          Approved work that was distributed and rejected cases are kept here.
+          Completed records are locked.
+        </p>
+      </div>
+      <div className="problem-grid">
+        {done.length ? (
+          done.map((r) => <ProblemCard key={r.id} report={r} />)
+        ) : (
+          <Empty
+            title="No completed problems"
+            text="Approved allocations will appear here after distribution."
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+function ReportsBoard({
+  reports,
+  review,
+}: {
+  reports: Incident[];
+  review?: boolean;
+}) {
   return (
     <div className="content">
       <div className="formhead">
         <span className="eyebrow">FIELD REPORTS</span>
-        <h2>Problem boxes</h2>
-        <p>Use the arrows or click a map point to move between submissions.</p>
+        <h2>All problem records</h2>
       </div>
       <div className="problem-grid">
         {reports.map((r) => (
@@ -2051,7 +1847,6 @@ function ReportsBoard({ reports }: { reports: Incident[] }) {
     </div>
   );
 }
-
 function Resources({
   resources,
   refresh,
@@ -2059,33 +1854,60 @@ function Resources({
   resources: Resource[];
   refresh: () => void;
 }) {
-  const [items, setItems] = useState<Resource[]>(resources);
-  const [form, setForm] = useState({
-    category: "Food",
-    item_name: "Rice",
-    quantity: "",
-    unit: "packets",
-    location: "",
-  });
-  const [err, setErr] = useState("");
-  useEffect(() => setItems(resources), [resources]);
-  async function add(e: React.FormEvent) {
+  const [edit, setEdit] = useState<Resource | null>(null),
+    [form, setForm] = useState({
+      category: "Food",
+      item_name: "Rice",
+      quantity: "",
+      unit: "packets",
+      location: "",
+    }),
+    [err, setErr] = useState("");
+  useEffect(() => {
+    if (edit)
+      setForm({
+        category: edit.category,
+        item_name: edit.item_name,
+        quantity: String(edit.quantity),
+        unit: edit.unit,
+        location: edit.location,
+      });
+  }, [edit]);
+  async function save(e: React.FormEvent) {
     e.preventDefault();
     try {
-      await api("/resources", {
-        method: "POST",
-        body: JSON.stringify({ ...form, quantity: Number(form.quantity) }),
+      const body = { ...form, quantity: Number(form.quantity) };
+      if (edit)
+        await api(`/resources/${edit.id}`, {
+          method: "PUT",
+          body: JSON.stringify(body),
+        });
+      else
+        await api("/resources", { method: "POST", body: JSON.stringify(body) });
+      setEdit(null);
+      setForm({
+        category: "Food",
+        item_name: "Rice",
+        quantity: "",
+        unit: "packets",
+        location: "",
       });
-      setForm({ ...form, quantity: "", location: "" });
       setErr("");
-      const latest = await api("/resources");
-      setItems(latest);
       refresh();
     } catch (e: any) {
       setErr(e.message);
     }
   }
-  const categories = [
+  async function del(id: number) {
+    if (!confirm("Delete this resource?")) return;
+    try {
+      await api(`/resources/${id}`, { method: "DELETE" });
+      refresh();
+    } catch (e: any) {
+      setErr(e.message);
+    }
+  }
+  const cats = [
     "Food",
     "Water",
     "Medical Team",
@@ -2098,21 +1920,21 @@ function Resources({
     <div className="content">
       <div className="formhead">
         <span className="eyebrow">COORDINATOR RESOURCE PAGE</span>
-        <h2>Manually enter resources</h2>
+        <h2>{edit ? "Edit resource" : "Manually enter resources"}</h2>
         <p>
-          Rice, curry, water, food packets, medical teams and any future
-          resource type can be added here before emergency allocation.
+          Edit and delete are active. Resources can be changed while they are in
+          stock.
         </p>
       </div>
       <div className="resource-layout">
-        <form className="reportform" onSubmit={add}>
+        <form className="reportform" onSubmit={save}>
           <label>
-            Resource category
+            Category
             <select
               value={form.category}
               onChange={(e) => setForm({ ...form, category: e.target.value })}
             >
-              {categories.map((x) => (
+              {cats.map((x) => (
                 <option key={x}>{x}</option>
               ))}
             </select>
@@ -2123,7 +1945,6 @@ function Resources({
               required
               value={form.item_name}
               onChange={(e) => setForm({ ...form, item_name: e.target.value })}
-              placeholder="e.g. Rice, Curry, Drinking Water, Medical Team"
             />
           </label>
           <label>
@@ -2145,7 +1966,7 @@ function Resources({
             />
           </label>
           <label>
-            Available at city / village / depot
+            Location
             <input
               required
               value={form.location}
@@ -2153,12 +1974,23 @@ function Resources({
             />
           </label>
           {err && <TimedMessage message={err} type="error" />}
-          <button className="primary">
-            Add resource <PackageCheck />
-          </button>
+          <div className="form-actions">
+            <button className="primary">
+              {edit ? "Save changes" : "Add resource"} <PackageCheck />
+            </button>
+            {edit && (
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => setEdit(null)}
+              >
+                Cancel
+              </button>
+            )}
+          </div>
         </form>
         <div className="resource-list">
-          {items.map((r) => (
+          {resources.map((r) => (
             <div className="resource-card" key={r.id}>
               <span className="resource-icon">
                 <Boxes />
@@ -2172,6 +2004,14 @@ function Resources({
               <strong>
                 {r.quantity} {r.unit}
               </strong>
+              <div className="row-actions">
+                <button className="secondary" onClick={() => setEdit(r)}>
+                  <Edit3 />
+                </button>
+                <button className="danger-btn" onClick={() => del(r.id)}>
+                  <Trash2 />
+                </button>
+              </div>
             </div>
           ))}
         </div>
@@ -2182,66 +2022,37 @@ function Resources({
 function Allocation({
   reports,
   resources,
+  refresh,
 }: {
   reports: Incident[];
   resources: Resource[];
+  refresh: () => void;
 }) {
+  const approved = reports
+    .filter((r) => r.status === "APPROVED")
+    .sort((a, b) => b.score - a.score);
   return (
     <div className="content">
       <div className="formhead">
         <span className="eyebrow">ALLOCATION</span>
         <h2>Emergency allocation workspace</h2>
         <p>
-          Match manually entered resources to the highest priority verified
-          problems.
+          Critical and high priority approved problems are handled first.
+          Distribution consumes stock so the next decision uses the remaining
+          resources.
         </p>
       </div>
       <div className="allocation-grid">
-        {reports
-          .slice()
-          .sort((a, b) => b.score - a.score)
-          .map((r) => (
-            <div className="allocation-card" key={r.id}>
-              <div>
-                <span className={"badge " + r.severity.toLowerCase()}>
-                  {r.severity}
-                </span>
-                <h3>{r.area}</h3>
-                <p>
-                  {r.population} people · need score {r.score}/100
-                </p>
-              </div>
-              <div className="allocation-resources">
-                {resources
-                  .filter((x) => x.category === "Food")
-                  .slice(0, 2)
-                  .map((x) => (
-                    <span key={x.id}>
-                      Food: {x.quantity} {x.unit}
-                    </span>
-                  ))}
-                {resources
-                  .filter((x) => x.category === "Water")
-                  .slice(0, 2)
-                  .map((x) => (
-                    <span key={x.id}>
-                      Water: {x.quantity} {x.unit}
-                    </span>
-                  ))}
-                {resources
-                  .filter((x) => x.category.includes("Medical"))
-                  .slice(0, 2)
-                  .map((x) => (
-                    <span key={x.id}>
-                      Medical: {x.quantity} {x.unit}
-                    </span>
-                  ))}
-              </div>
-              <button className="secondary">
-                Prepare allocation <Check />
-              </button>
-            </div>
-          ))}
+        {approved.length ? (
+          approved.map((r) => (
+            <ReviewCard key={r.id} report={r} refresh={refresh} />
+          ))
+        ) : (
+          <Empty
+            title="Nothing ready for allocation"
+            text="Approve a pending problem first. If resources are insufficient, it will be escalated to another coordinator."
+          />
+        )}
       </div>
     </div>
   );
@@ -2253,10 +2064,10 @@ function Analytics({ reports }: { reports: Incident[] }) {
       <div className="formhead">
         <span className="eyebrow">ANALYTICS</span>
         <h2>Operational analytics</h2>
-        <p>Live report priority and affected-population overview.</p>
+        <p>Explainable priority scores by affected area.</p>
       </div>
       <div className="chart-card">
-        <h3>Need score by affected area</h3>
+        <h3>Need score</h3>
         <div className="bar-chart">
           {reports.map((r) => (
             <div className="bar-row" key={r.id}>
@@ -2272,20 +2083,17 @@ function Analytics({ reports }: { reports: Incident[] }) {
     </div>
   );
 }
-
 function Messages() {
-  const [items, setItems] = useState<any[]>([]);
-  const [body, setBody] = useState("");
+  const [items, setItems] = useState<any[]>([]),
+    [body, setBody] = useState("");
   const load = () =>
     api("/messages")
       .then(setItems)
       .catch(() => {});
   useEffect(() => {
     load();
-    const t = setInterval(load, 4000);
-    return () => clearInterval(t);
   }, []);
-  const send = async (e: React.FormEvent) => {
+  async function send(e: React.FormEvent) {
     e.preventDefault();
     if (!body.trim()) return;
     await api("/messages", {
@@ -2294,25 +2102,16 @@ function Messages() {
     });
     setBody("");
     load();
-  };
+  }
   return (
     <div className="content">
       <div className="formhead">
         <span className="eyebrow">MESSAGES</span>
         <h2>Operational messages</h2>
-        <p>
-          Administrator instructions and role messages are delivered into the
-          notification center.
-        </p>
       </div>
       <div className="message-list">
         {items.map((m) => (
-          <div
-            className={
-              "message " + (m.sender_role === "Admin" ? "from-admin" : "")
-            }
-            key={m.id}
-          >
+          <div className="message" key={m.id}>
             <small>
               {m.sender_role} · {new Date(m.created_at).toLocaleString()}
             </small>
@@ -2333,96 +2132,69 @@ function Messages() {
     </div>
   );
 }
-
-function Admin({
-  page,
-  user,
-  selectPage,
-  refresh,
-}: {
-  page: string;
-  user: User;
-  selectPage: (x: string) => void;
-  refresh: () => void;
-}) {
-  if (page === "Profile") return <AdminProfile user={user} />;
-  if (page === "Users") return <AdminUsers refresh={refresh} />;
-  if (page === "Messages") return <AdminMessages refresh={refresh} />;
-  if (page === "Coordinator Workspace")
-    return <AdminCoordinatorWorkspace refresh={refresh} />;
-  if (page === "Audit Logs") return <AuditLogs />;
-  if (page === "Resources") return <AdminResources />;
-  if (page === "System Overview" || page === "System Health")
-    return <AdminOverview page={page} />;
-  if (page === "Roles & Permissions") return <RolesPermissions />;
-  return <AdminOverview page={page} />;
-}
-function AdminOverview({ page }: { page: string }) {
-  const [s, setS] = useState<any>();
-  useEffect(() => {
-    api("/admin/summary")
-      .then(setS)
-      .catch(() => {});
-  }, []);
+function Profile({ user }: { user: User }) {
   return (
     <div className="content">
-      <WelcomeBanner name="Admin" />
-      <div className="headline">
-        <div>
-          <div className="live">
-            <span />
-            SYSTEM ADMINISTRATION
-          </div>
-          <h2>{page}</h2>
-          <p>
-            Administrator controls cover users, roles, resources, messages,
-            audit history and a coordinator-equivalent operational workspace.
-          </p>
-        </div>
+      <div className="formhead">
+        <span className="eyebrow">PROFILE</span>
+        <h2>{user.name}</h2>
+        <p>Account information.</p>
       </div>
-      <div className="metrics">
-        <div>
-          <span>TOTAL USERS</span>
-          <strong>{s?.total_users ?? "—"}</strong>
-          <small>
-            <i /> Active accounts
-          </small>
+      <div className="profile-card">
+        <div className="profile-avatar">
+          <CircleUserRound />
         </div>
-        <div>
-          <span>FIELD WORKERS</span>
-          <strong>{s?.field_workers ?? "—"}</strong>
-          <small>
-            <i /> Registered
-          </small>
-        </div>
-        <div>
-          <span>COORDINATORS</span>
-          <strong>{s?.coordinators ?? "—"}</strong>
-          <small>
-            <i /> Registered
-          </small>
-        </div>
-        <div>
-          <span>REPORTS</span>
-          <strong>{s?.reports ?? "—"}</strong>
-          <small>
-            <i /> Server records
-          </small>
-        </div>
-      </div>
-      <div className="adminpanel">
-        <ShieldCheck />
-        <div>
-          <h3>Secure administration</h3>
-          <p>
-            User passwords are never returned by the API and are never shown in
-            the admin UI. Forgot-password flow only permits setting a new
-            password after verified email OTP.
-          </p>
+        <div className="profile-grid">
+          <label>
+            Username
+            <input value={user.username} disabled />
+          </label>
+          <label>
+            Role
+            <input value={user.role} disabled />
+          </label>
+          <label>
+            Email
+            <input value={user.email} disabled />
+          </label>
+          <label>
+            Mobile
+            <input value={user.phone} disabled />
+          </label>
         </div>
       </div>
     </div>
   );
+}
+function WelcomeBanner({ name }: { name: string }) {
+  return (
+    <div className="welcome-banner">
+      <div>
+        <span className="eyebrow">WELCOME</span>
+        <h3>Welcome {name}</h3>
+        <p>Your DisasterRelief workspace is ready.</p>
+      </div>
+    </div>
+  );
+}
+function Admin({
+  page,
+  user,
+  refresh,
+}: {
+  page: string;
+  user: User;
+  refresh: () => void;
+}) {
+  if (page === "Profile") return <AdminProfile user={user} />;
+  if (page === "Users") return <AdminUsers refresh={refresh} />;
+  if (page === "Messages") return <AdminMessages />;
+  if (page === "Coordinator Workspace")
+    return <AdminCoordinator refresh={refresh} />;
+  if (page === "Resources") return <AdminResources />;
+  if (page === "Audit Logs") return <AuditLogs />;
+  if (page === "Roles & Permissions") return <Roles />;
+  return <AdminOverview page={page} />;
 }
 function AdminProfile({ user }: { user: User }) {
   return (
@@ -2431,7 +2203,8 @@ function AdminProfile({ user }: { user: User }) {
         <span className="eyebrow">ADMIN PROFILE</span>
         <h2>{user.username}</h2>
         <p>
-          Administrator identity is protected. Passwords are never displayed.
+          Administrator identity is protected. Passwords are never displayed or
+          editable here.
         </p>
       </div>
       <div className="profile-card">
@@ -2460,6 +2233,62 @@ function AdminProfile({ user }: { user: User }) {
     </div>
   );
 }
+function AdminOverview({ page }: { page: string }) {
+  const [s, setS] = useState<any>();
+  useEffect(() => {
+    api("/admin/summary")
+      .then(setS)
+      .catch(() => {});
+  }, []);
+  return (
+    <div className="content">
+      <WelcomeBanner name="Admin" />
+      <div className="headline">
+        <div>
+          <div className="live">
+            <span />
+            SYSTEM ADMINISTRATION
+          </div>
+          <h2>{page}</h2>
+          <p>
+            Administrator controls remain protected while the operational
+            workflow is available in Coordinator Workspace.
+          </p>
+        </div>
+      </div>
+      <div className="metrics">
+        <div>
+          <span>ACTIVE USERS</span>
+          <strong>{s?.total_users ?? 0}</strong>
+        </div>
+        <div>
+          <span>FIELD WORKERS</span>
+          <strong>{s?.field_workers ?? 0}</strong>
+        </div>
+        <div>
+          <span>COORDINATORS</span>
+          <strong>{s?.coordinators ?? 0}</strong>
+        </div>
+        <div>
+          <span>PENDING / COMPLETED</span>
+          <strong>
+            {s ? `${s.reports_pending}/${s.reports_completed}` : "0/0"}
+          </strong>
+        </div>
+      </div>
+      <div className="adminpanel">
+        <ShieldCheck />
+        <div>
+          <h3>Admin protected</h3>
+          <p>
+            The administrator credentials are configured on the server and are
+            not stored as a normal user record.
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
 function AdminUsers({ refresh }: { refresh: () => void }) {
   const [users, setUsers] = useState<any[]>([]);
   const load = () =>
@@ -2469,16 +2298,8 @@ function AdminUsers({ refresh }: { refresh: () => void }) {
   useEffect(() => {
     load();
   }, []);
-  async function update(id: number, role: string, active: boolean) {
-    await api(`/admin/users/${id}`, {
-      method: "PUT",
-      body: JSON.stringify({ role, active }),
-    });
-    load();
-    refresh();
-  }
-  async function remove(id: number) {
-    if (!confirm("Remove this user? They will no longer be able to login."))
+  async function del(id: number) {
+    if (!confirm("Delete this user and all their user-related records?"))
       return;
     await api(`/admin/users/${id}`, { method: "DELETE" });
     load();
@@ -2488,11 +2309,8 @@ function AdminUsers({ refresh }: { refresh: () => void }) {
     <div className="content">
       <div className="formhead">
         <span className="eyebrow">ADMINISTRATION</span>
-        <h2>Manage all users</h2>
-        <p>
-          Change roles, disable accounts and remove users. Passwords are never
-          visible.
-        </p>
+        <h2>Manage users</h2>
+        <p>The Admin row is protected and cannot be changed.</p>
       </div>
       <div className="table-wrap">
         <table>
@@ -2501,9 +2319,6 @@ function AdminUsers({ refresh }: { refresh: () => void }) {
               <th>Name</th>
               <th>Username</th>
               <th>Role</th>
-              <th>Email</th>
-              <th>Phone</th>
-              <th>Created</th>
               <th>Status</th>
               <th>Actions</th>
             </tr>
@@ -2513,41 +2328,15 @@ function AdminUsers({ refresh }: { refresh: () => void }) {
               <tr key={u.id}>
                 <td>{u.name}</td>
                 <td>{u.username}</td>
-                <td>
-                  {u.role === "Admin" ? (
-                    <span className="badge medium">Admin</span>
-                  ) : (
-                    <select
-                      value={u.role}
-                      onChange={(e) => update(u.id, e.target.value, u.active)}
-                    >
-                      <option>Field Worker</option>
-                      <option>Coordinator</option>
-                    </select>
-                  )}
-                </td>
-                <td>{u.email}</td>
-                <td>{u.phone}</td>
-                <td>{new Date(u.created_at).toLocaleString()}</td>
+                <td>{u.role}</td>
                 <td>{u.active ? "Active" : "Removed"}</td>
                 <td>
                   {u.role === "Admin" ? (
                     <span className="muted-note">Protected</span>
                   ) : (
-                    <div className="row-actions">
-                      <button
-                        className="secondary"
-                        onClick={() => update(u.id, u.role, !u.active)}
-                      >
-                        {u.active ? "Disable" : "Enable"}
-                      </button>
-                      <button
-                        className="danger-btn"
-                        onClick={() => remove(u.id)}
-                      >
-                        <Trash2 />
-                      </button>
-                    </div>
+                    <button className="danger-btn" onClick={() => del(u.id)}>
+                      <Trash2 />
+                    </button>
                   )}
                 </td>
               </tr>
@@ -2558,11 +2347,11 @@ function AdminUsers({ refresh }: { refresh: () => void }) {
     </div>
   );
 }
-function AdminMessages({ refresh }: { refresh: () => void }) {
-  const [users, setUsers] = useState<any[]>([]);
-  const [recipient, setRecipient] = useState("");
-  const [body, setBody] = useState("");
-  const [sent, setSent] = useState("");
+function AdminMessages() {
+  const [users, setUsers] = useState<any[]>([]),
+    [recipient, setRecipient] = useState(""),
+    [body, setBody] = useState(""),
+    [sent, setSent] = useState("");
   useEffect(() => {
     api("/admin/users")
       .then(setUsers)
@@ -2571,15 +2360,16 @@ function AdminMessages({ refresh }: { refresh: () => void }) {
   async function send(e: React.FormEvent) {
     e.preventDefault();
     if (!recipient || !body.trim()) return;
-    await api("/messages", {
-      method: "POST",
-      body: JSON.stringify({ recipient_id: Number(recipient), body }),
-    });
-    setBody("");
-    setSent(
-      "Message sent. The recipient will see it in notifications and the message page.",
-    );
-    refresh();
+    try {
+      await api("/messages", {
+        method: "POST",
+        body: JSON.stringify({ recipient_id: Number(recipient), body }),
+      });
+      setBody("");
+      setSent("Message sent.");
+    } catch (e: any) {
+      setSent(e.message);
+    }
   }
   return (
     <div className="content">
@@ -2587,23 +2377,23 @@ function AdminMessages({ refresh }: { refresh: () => void }) {
         <span className="eyebrow">ADMIN MESSAGING</span>
         <h2>Send instruction to users</h2>
         <p>
-          Example: “Please add resources.” The recipient receives a notification
-          when they login or while they are online.
+          Send an operational message to an active field worker or coordinator.
         </p>
       </div>
       <form className="message-compose-card" onSubmit={send}>
         <label>
           Recipient
           <select
+            required
             value={recipient}
             onChange={(e) => setRecipient(e.target.value)}
           >
-            <option value="">Select a coordinator or field worker</option>
+            <option value="">Select user</option>
             {users
-              .filter((u) => u.active)
+              .filter((u) => u.active && u.role !== "Admin")
               .map((u) => (
                 <option key={u.id} value={u.id}>
-                  {u.name} · {u.role} · {u.username}
+                  {u.name} · {u.role}
                 </option>
               ))}
           </select>
@@ -2614,7 +2404,6 @@ function AdminMessages({ refresh }: { refresh: () => void }) {
             required
             value={body}
             onChange={(e) => setBody(e.target.value)}
-            placeholder="Please add resources…"
           />
         </label>
         {sent && <TimedMessage message={sent} />}
@@ -2625,43 +2414,70 @@ function AdminMessages({ refresh }: { refresh: () => void }) {
     </div>
   );
 }
-function AuditLogs() {
-  const [logs, setLogs] = useState<any[]>([]);
+function AdminCoordinator({ refresh }: { refresh: () => void }) {
+  const [data, setData] = useState<any>({ reports: [], resources: [] });
   useEffect(() => {
-    api("/admin/audit-logs")
-      .then(setLogs)
+    api("/admin/coordinator-data")
+      .then(setData)
       .catch(() => {});
-  }, []);
+  }, [refresh]);
+  const pending = (data.reports || []).filter((r: any) =>
+    ["PENDING", "ESCALATED"].includes(r.status),
+  );
   return (
     <div className="content">
-      <div className="formhead">
-        <span className="eyebrow">AUDIT LOGS</span>
-        <h2>Who did what and when</h2>
-        <p>Only username, type, action, date and time are shown.</p>
+      <div className="headline">
+        <div>
+          <div className="live">
+            <span />
+            ADMIN COORDINATOR MODE
+          </div>
+          <h2>Coordinator workspace</h2>
+          <p>
+            Admin can observe the same pending/completed workflow without
+            changing the protected admin identity.
+          </p>
+        </div>
       </div>
-      <div className="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Username</th>
-              <th>Type</th>
-              <th>Action</th>
-              <th>Date</th>
-              <th>Time</th>
-            </tr>
-          </thead>
-          <tbody>
-            {logs.map((l, i) => (
-              <tr key={i}>
-                <td>{l.actor_username}</td>
-                <td>{l.actor_role}</td>
-                <td>{l.action}</td>
-                <td>{l.date}</td>
-                <td>{l.time}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      <div className="metrics">
+        <div>
+          <span>PENDING</span>
+          <strong>{pending.length}</strong>
+        </div>
+        <div>
+          <span>COMPLETED</span>
+          <strong>
+            {
+              (data.reports || []).filter((r: any) => r.status === "COMPLETED")
+                .length
+            }
+          </strong>
+        </div>
+        <div>
+          <span>CRITICAL</span>
+          <strong>
+            {pending.filter((r: any) => r.severity === "CRITICAL").length}
+          </strong>
+        </div>
+        <div>
+          <span>RESOURCES</span>
+          <strong>
+            {(data.resources || []).filter((r: any) => r.quantity > 0).length}
+          </strong>
+        </div>
+      </div>
+      <div className="panel">
+        <div className="panelhead">
+          <div>
+            <span className="eyebrow">PENDING PROBLEMS</span>
+            <h3>Read-only operational view</h3>
+          </div>
+        </div>
+        <div className="problem-grid">
+          {pending.map((r: any) => (
+            <ProblemCard key={r.id} report={r} />
+          ))}
+        </div>
       </div>
     </div>
   );
@@ -2700,132 +2516,70 @@ function AdminResources() {
     </div>
   );
 }
-function RolesPermissions() {
+function AuditLogs() {
+  const [logs, setLogs] = useState<any[]>([]);
+  useEffect(() => {
+    api("/admin/audit-logs")
+      .then(setLogs)
+      .catch(() => {});
+  }, []);
+  return (
+    <div className="content">
+      <div className="formhead">
+        <span className="eyebrow">AUDIT LOGS</span>
+        <h2>Audit history</h2>
+      </div>
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Username</th>
+              <th>Type</th>
+              <th>Action</th>
+              <th>Time</th>
+            </tr>
+          </thead>
+          <tbody>
+            {logs.map((l, i) => (
+              <tr key={i}>
+                <td>{l.actor_username}</td>
+                <td>{l.actor_role}</td>
+                <td>{l.action}</td>
+                <td>{l.created_at}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+function Roles() {
   return (
     <div className="content">
       <div className="formhead">
         <span className="eyebrow">ROLES & PERMISSIONS</span>
         <h2>Role control</h2>
-        <p>
-          Admin governs accounts; coordinators manage resources and response;
-          field workers submit verified reports.
-        </p>
       </div>
       <div className="role-grid">
         <div>
           <ShieldCheck />
           <h3>Admin</h3>
-          <p>
-            Manage users, roles, messages, audit logs and the full coordinator
-            workspace.
-          </p>
+          <p>Protected identity and system governance.</p>
         </div>
         <div>
           <Activity />
           <h3>Coordinator</h3>
           <p>
-            Enter resources, monitor live reports and map points, review
-            notifications and prepare allocations.
+            Approve/reject reports, check resources and distribute approved
+            allocations.
           </p>
         </div>
         <div>
           <MapPinned />
           <h3>Field Worker</h3>
-          <p>
-            Submit GPS-verified reports with optional camera/photo evidence and
-            view assigned work.
-          </p>
+          <p>Submit GPS-verified disaster reports.</p>
         </div>
-      </div>
-    </div>
-  );
-}
-function AdminCoordinatorWorkspace({ refresh }: { refresh: () => void }) {
-  const [data, setData] = useState<any>({ reports: [], resources: [] });
-  useEffect(() => {
-    const load = () =>
-      api("/admin/coordinator-data")
-        .then(setData)
-        .catch(() => {});
-    load();
-    const t = setInterval(load, 5000);
-    return () => clearInterval(t);
-  }, []);
-  return (
-    <div className="content">
-      <div className="headline">
-        <div>
-          <div className="live">
-            <span />
-            ADMIN COORDINATOR MODE
-          </div>
-          <h2>Coordinator workspace</h2>
-          <p>
-            Admin can perform the same operational work when no coordinator is
-            available.
-          </p>
-        </div>
-      </div>
-      <div className="metrics">
-        <div>
-          <span>PROBLEMS</span>
-          <strong>{data.reports.length}</strong>
-          <small>
-            <i /> Live
-          </small>
-        </div>
-        <div>
-          <span>RESOURCES</span>
-          <strong>{data.resources.length}</strong>
-          <small>
-            <i /> Available
-          </small>
-        </div>
-        <div>
-          <span>CRITICAL</span>
-          <strong>
-            {data.reports.filter((r: any) => r.severity === "CRITICAL").length}
-          </strong>
-          <small className="danger">
-            <i /> Priority
-          </small>
-        </div>
-      </div>
-      <div className="grid">
-        <div className="panel map-panel">
-          <div className="panelhead">
-            <div>
-              <span className="eyebrow">REAL-TIME MAP</span>
-              <h3>All field reports</h3>
-            </div>
-          </div>
-          <div className="real-map">
-            <RealMap
-              reports={data.reports}
-              center={
-                data.reports[0]
-                  ? [data.reports[0].lat, data.reports[0].lng]
-                  : undefined
-              }
-            />
-          </div>
-        </div>
-        <div className="panel problem-column">
-          <div className="panelhead">
-            <div>
-              <span className="eyebrow">PROBLEMS</span>
-              <h3>Submitted incidents</h3>
-            </div>
-          </div>
-          <div className="problem-scroll">
-            {data.reports.map((r: any) => (
-              <ProblemCard key={r.id} report={r} compact />
-            ))}
-          </div>
-        </div>
-      </div>
-      <div className="admin-quick-resource">
-        <Resources resources={data.resources} refresh={refresh} />
       </div>
     </div>
   );
@@ -2841,5 +2595,7 @@ function Empty({ title, text }: { title: string; text: string }) {
     </div>
   );
 }
-
-createRoot(document.getElementById("root")!).render(<App />);
+rootRender();
+function rootRender() {
+  createRoot(document.getElementById("root")!).render(<App />);
+}

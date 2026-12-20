@@ -6,6 +6,7 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, EmailStr
 from dotenv import load_dotenv
+from ml_model import predict_need_score
 
 BASE_DIR=Path(__file__).resolve().parent
 load_dotenv(BASE_DIR/'.env')
@@ -68,11 +69,16 @@ def audit(username,role,action,details=''):
 def notify(c,user_id=None,role=None,title='',body=''):
     c.execute('INSERT INTO notifications(user_id,role,title,body,created_at) VALUES(?,?,?,?,?)',(user_id,role,title,body,now_iso()))
 
-def priority_score(pop,food,water,medical,emergency):
-    # Transparent operational scoring; this is NOT ML. It is deliberately explainable until real labelled historical data is available.
-    p=min(45,pop/20); f=min(20,food/10); w=min(20,water/25); m=min(20,medical*2)
-    mult={'Earthquake':1.15,'Cyclone':1.10,'Flood':1.08,'Landslide':1.12,'Fire':1.08,'Other':1.0}.get(emergency,1.0)
-    return min(100,round((p+f+w+m)*mult))
+def priority_score(pop, food, water, medical, emergency):
+    # ML-based need prediction using the synthetic disaster-relief dataset.
+    return predict_need_score(
+        population=pop,
+        food=food,
+        water=water,
+        medical=medical,
+        emergency_type=emergency,
+    )
+
 def severity(score): return 'CRITICAL' if score>=75 else 'HIGH' if score>=50 else 'MEDIUM' if score>=25 else 'LOW'
 def need_units(r): return {'Food':float(r['food']),'Water':float(r['water']),'Medical':float(r['medical'])}
 def resource_totals(c):
@@ -116,6 +122,41 @@ def login(data:LoginIn):
     c=db(); r=c.execute('SELECT * FROM users WHERE (lower(username)=lower(?) OR lower(email)=lower(?)) AND role=? AND active=1',(data.identifier,data.identifier,data.role)).fetchone()
     if not r or not verify_password(data.password,r['password_hash']): c.close(); raise HTTPException(401,'Invalid username/email or password')
     c.execute('UPDATE users SET last_login=? WHERE id=?',(now_iso(),r['id'])); c.commit(); c.close(); t=create_session(r['id']); audit(r['username'],r['role'],'LOGIN','User logged in'); return {'authenticated':True,'token':t,'role':r['role'],'username':r['username'],'name':r['name'],'email':r['email'],'phone':r['phone']}
+@app.get("/auth/signup/check")
+def signup_check(email: str = "", username: str = "", phone: str = ""):
+    c = db()
+
+    result = {
+        "username_used": False,
+        "email_used": False,
+        "phone_used": False,
+    }
+
+    if username.strip():
+        row = c.execute(
+            "SELECT 1 FROM users WHERE lower(username)=lower(?) LIMIT 1",
+            (username.strip(),),
+        ).fetchone()
+        result["username_used"] = row is not None
+
+    if email.strip():
+        row = c.execute(
+            "SELECT 1 FROM users WHERE lower(email)=lower(?) LIMIT 1",
+            (email.strip(),),
+        ).fetchone()
+        result["email_used"] = row is not None
+
+    if phone.strip():
+        row = c.execute(
+            "SELECT 1 FROM users WHERE phone=? LIMIT 1",
+            (phone.strip(),),
+        ).fetchone()
+        result["phone_used"] = row is not None
+
+    c.close()
+    return result
+
+
 @app.post('/auth/signup/request-otp')
 def signup_request(data:SignupRequest):
     if data.role not in ('Field Worker','Coordinator') or not valid_password(data.password): raise HTTPException(400,'Invalid account type or password rules.')
@@ -258,26 +299,78 @@ def review_report(report_id:str,data:ReviewIn,authorization:str|None=Header(defa
     if r['status'] not in ('PENDING','ESCALATED'):c.close();raise HTTPException(409,'This report is already reviewed and cannot be edited or deleted.')
     if r['status']=='ESCALATED' and r['assigned_coordinator_id'] not in (None,u['id']):
         c.close(); raise HTTPException(403,'This report is assigned to another coordinator.')
-    if data.decision=='reject':
-        c.execute("UPDATE reports SET status='REJECTED',assigned_coordinator_id=?,reveiwed_by=?,reviewed_at=?,rejection_reason=? WHERE id=?",(u['id'],u['id'],now_iso(),data.rejection_reason or 'Rejected by coordinator.',report_id));notify(c,user_id=r['submitted_by'],title='Report rejected',body=f'{r["area"]}: {data.rejection_reason or "The coordinator rejected this report."}');c.commit();c.close();audit(u['username'],u['role'],'REPORT_REJECTED',report_id);return report_dict(report_id)
-    ok,plan=allocation_plan(c,r)
-    if ok:
-        c.execute("UPDATE reports SET status='APPROVED',assigned_coordinator_id=?,reveiwed_by=?,reviewed_at=?,allocation_json=? WHERE id=?",(u['id'],u['id'],now_iso(),json.dumps(plan),report_id));notify(c,user_id=r['submitted_by'],title='Report approved',body=f'{r["area"]} was approved. Resources are available for allocation.');c.commit();c.close();audit(u['username'],u['role'],'REPORT_APPROVED',report_id);return {**report_dict(report_id),'allocation':plan,'resource_status':'SUFFICIENT'}
-    if r['status']=='ESCALATED':
-        # The reassigned coordinator keeps ownership until resources are added.
-        c.execute("UPDATE reports SET status='ESCALATED',assigned_coordinator_id=?,reveiwed_by=?,reviewed_at=?,allocation_json=? WHERE id=?",(u['id'],u['id'],now_iso(),json.dumps(plan),report_id));notify(c,user_id=u['id'],title='Resources still insufficient',body=f'{r["area"]} still needs additional resources. Add stock, then approve again.');status='ESCALATED'; other=None
-    else:
-        other=c.execute("SELECT u.id,u.name,u.username FROM users u WHERE u.role='Coordinator' AND u.active=1 AND u.id<>? ORDER BY (SELECT count(*) FROM reports rr WHERE rr.assigned_coordinator_id=u.id AND rr.status IN ('PENDING','ESCALATED','APPROVED')),u.id LIMIT 1",(u['id'],)).fetchone()
-        if other:
-            c.execute("UPDATE reports SET status='ESCALATED',assigned_coordinator_id=?,reveiwed_by=?,reviewed_at=?,allocation_json=? WHERE id=?",(other['id'],u['id'],now_iso(),json.dumps(plan),report_id));notify(c,user_id=other['id'],title='Escalated report',body=f'{r["area"]} needs additional resources. Review and coordinate allocation.');notify(c,user_id=r['submitted_by'],title='Report escalated',body=f'{r["area"]} was reviewed and sent to another coordinator because current resources are insufficient.');status='ESCALATED'
-        else:
-            c.execute("UPDATE reports SET status='PENDING',assigned_coordinator_id=?,reveiwed_by=?,reviewed_at=?,allocation_json=? WHERE id=?",(u['id'],u['id'],now_iso(),json.dumps(plan),report_id));notify(c,user_id=u['id'],title='Resources insufficient',body=f'{r["area"]} remains pending because no second coordinator is available.');status='PENDING'; other=None
-    c.commit();c.close();audit(u['username'],u['role'],'REPORT_ESCALATED' if status=='ESCALATED' else 'REPORT_REVIEWED',report_id);return {**report_dict(report_id),'allocation':plan,'resource_status':'INSUFFICIENT','next_coordinator_id':other['id'] if other else None}
+    if data.decision == 'reject':
+        reason = data.rejection_reason.strip()
+        if not reason:
+            c.close()
+            raise HTTPException(400, 'A rejection reason is required.')
+
+        c.execute(
+            """UPDATE reports
+               SET status='REJECTED',
+                   assigned_coordinator_id=?,
+                   reveiwed_by=?,
+                   reviewed_at=?,
+                   rejection_reason=?
+               WHERE id=?""",
+            (u['id'], u['id'], now_iso(), reason, report_id)
+        )
+
+        notify(
+            c,
+            user_id=r['submitted_by'],
+            title='Report rejected',
+            body=f'{r["area"]}: {reason}'
+        )
+        c.commit()
+        c.close()
+        audit(u['username'], u['role'], 'REPORT_REJECTED', report_id)
+        return report_dict(report_id)
+    # Approval is independent of current resource availability.
+    # The coordinator can approve the report first and allocate
+    # resources after reviewing the resource status.
+    ok, plan = allocation_plan(c, r)
+    resource_status = "SUFFICIENT" if ok else "INSUFFICIENT"
+
+    c.execute(
+        "UPDATE reports SET status='APPROVED', assigned_coordinator_id=?, reviewed_by=?, reviewed_at=?, allocation_json=? WHERE id=?",
+        (u['id'],u['id'],now_iso(),json.dumps(plan),report_id)
+    )
+
+    notify(
+        c,
+        user_id=r['submitted_by'],
+        title='Report approved',
+        body=f'[{r["area"]}] was approved by the coordinator. Resource status: {resource_status}.'
+    )
+
+    c.commit()
+    c.close()
+
+    audit(
+        u['username'],
+        u['role'],
+        'REPORT_APPROVED',
+        report_id
+    )
+
+    return {
+        **report_dict(report_id),
+        'allocation': plan,
+        'resource_status': resource_status
+    }
+
 @app.post('/reports/{report_id}/complete')
 def complete_report(report_id:str,data:CompleteIn,authorization:str|None=Header(default=None)):
     u,_=current_user(authorization)
     if u['role']!='Coordinator':raise HTTPException(403,'Only coordinators can complete allocations.')
-    c=db();r=c.execute('SELECT * FROM reports WHERE id=?',(report_id,)).fetchone()
+    c=db()
+
+    # Atomic allocation transaction: prevents concurrent coordinators
+    # from consuming the same resource stock.
+    c.execute('BEGIN IMMEDIATE')
+
+    r=c.execute('SELECT * FROM reports WHERE id=?',(report_id,)).fetchone()
     if not r: c.close();raise HTTPException(404,'Report not found.')
     if r['status']!='APPROVED':c.close();raise HTTPException(409,'Only an approved report can be marked completed.')
     plan=json.loads(r['allocation_json'] or '{}'); need=need_units(r); totals=resource_totals(c)
@@ -327,17 +420,63 @@ def notification_read(nid:int,authorization:str|None=Header(default=None)):
     u,_=current_user(authorization);c=db();c.execute('UPDATE notifications SET read=1 WHERE id=? AND (user_id=? OR role=?)',(nid,u['id'],u['role']));c.commit();c.close();return {'ok':True}
 @app.get('/messages')
 def messages(authorization:str|None=Header(default=None)):
-    u,_=current_user(authorization);c=db();rows=c.execute("SELECT * FROM messages WHERE recipient_id=? OR recipient_role=? OR (sender_id=? AND sender_role=?) ORDER BY created_at DESC",(u['id'],u['role'],u['id'],u['role'])).fetchall();c.close();return [dict(x) for x in rows]
+    if authorization and authorization.startswith('Admin '):
+        require_admin(authorization)
+        c=db()
+        rows=c.execute("""
+            SELECT m.*,
+              CASE WHEN m.sender_id=0 THEN ? ELSE COALESCE(s.username,'Former user') END AS sender_username,
+              CASE WHEN m.recipient_id=0 THEN ?
+                   WHEN m.recipient_id IS NULL THEN COALESCE(m.recipient_role,'All users')
+                   ELSE COALESCE(r.username,'Former user') END AS recipient_username
+            FROM messages m
+            LEFT JOIN users s ON s.id=m.sender_id
+            LEFT JOIN users r ON r.id=m.recipient_id
+            ORDER BY m.created_at ASC, m.id ASC
+        """,(ADMIN_USERNAME,ADMIN_USERNAME)).fetchall()
+        c.close()
+        return [dict(x) for x in rows]
+    u,_=current_user(authorization)
+    c=db()
+    rows=c.execute("""
+        SELECT m.*,
+          CASE WHEN m.sender_id=0 THEN ? ELSE COALESCE(s.username,'Former user') END AS sender_username,
+          CASE WHEN m.recipient_id=0 THEN ?
+               WHEN m.recipient_id IS NULL THEN COALESCE(m.recipient_role,'All users')
+               ELSE COALESCE(r.username,'Former user') END AS recipient_username
+        FROM messages m
+        LEFT JOIN users s ON s.id=m.sender_id
+        LEFT JOIN users r ON r.id=m.recipient_id
+        WHERE m.recipient_id=? OR m.sender_id=?
+              OR (m.recipient_id IS NULL AND m.recipient_role=?)
+        ORDER BY m.created_at ASC, m.id ASC
+    """,(ADMIN_USERNAME,ADMIN_USERNAME,u['id'],u['id'],u['role'])).fetchall()
+    c.close()
+    return [dict(x) for x in rows]
+
 @app.post('/messages')
 def send_message(data:MessageIn,authorization:str|None=Header(default=None)):
-    admin=authorization and authorization.startswith('Admin ');u,_=require_admin(authorization) if admin else current_user(authorization)
-    if u['role']!='Admin' and not data.recipient_id:raise HTTPException(400,'A recipient is required.')
-    c=db();role=data.recipient_role
-    if data.recipient_id:
-        target=c.execute('SELECT role FROM users WHERE id=? AND active=1',(data.recipient_id,)).fetchone()
-        if not target:c.close();raise HTTPException(404,'Recipient not found.')
-        role=target['role']
-    c.execute('INSERT INTO messages(sender_id,sender_role,recipient_id,recipient_role,body,created_at) VALUES(?,?,?,?,?,?)',(u['id'],u['role'],data.recipient_id,role,data.body,now_iso()));notify(c,user_id=data.recipient_id,role=None,title='New message',body=data.body) if data.recipient_id else notify(c,role=role,title='New message',body=data.body);c.commit();c.close();audit(u['username'],u['role'],'MESSAGE_SENT',data.body[:100]);return {'ok':True}
+    if not data.body.strip():
+        raise HTTPException(400,'Message cannot be empty.')
+    is_admin=bool(authorization and authorization.startswith('Admin '))
+    u,_=require_admin(authorization) if is_admin else current_user(authorization)
+    c=db()
+    if is_admin:
+        if not data.recipient_id or data.recipient_id <= 0:
+            c.close(); raise HTTPException(400,'Select a specific active recipient.')
+        target=c.execute('SELECT id,username,role FROM users WHERE id=? AND active=1',(data.recipient_id,)).fetchone()
+        if not target:
+            c.close(); raise HTTPException(404,'Recipient not found or inactive.')
+        sender_id=0; sender_role='Admin'; recipient_id=target['id']; recipient_role=target['role']
+        notify(c,user_id=recipient_id,title='New message from Admin',body=data.body.strip())
+    else:
+        # User replies are always sent to Admin; users cannot message other users directly.
+        sender_id=u['id']; sender_role=u['role']; recipient_id=0; recipient_role='Admin'
+    c.execute('INSERT INTO messages(sender_id,sender_role,recipient_id,recipient_role,body,created_at) VALUES(?,?,?,?,?,?)',
+              (sender_id,sender_role,recipient_id,recipient_role,data.body.strip(),now_iso()))
+    c.commit(); c.close()
+    audit(u['username'],u['role'],'MESSAGE_SENT',data.body.strip()[:100])
+    return {'ok':True}
 
 @app.get('/admin/users')
 def admin_users(authorization:str|None=Header(default=None)):
